@@ -1,0 +1,250 @@
+import os
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from PySide6.QtWidgets import QApplication, QMenu
+from brain import ConnectionLost, Reply
+from dialogs import Preferences, Journal
+from emotions import Emotion
+from main import Assistant
+from memory import Memory
+from movement import State
+from settings import Settings, ROOT
+from interface import ONLINE, LOST
+
+
+class NativeInterface(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+        cls.app.setStyle("Fusion")
+        cls.app.setStyleSheet((ROOT / "styles.qss").read_text("utf-8"))
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.ctl = Assistant(
+            self.app,
+            Settings(tts=False, motion=False),
+            Memory(Path(self.tmp.name) / "db.sqlite"),
+        )
+        self.addCleanup(self.close)
+
+    def close(self):
+        self.ctl.shutdown()
+        self.ctl.app.removeEventFilter(self.ctl)
+        self.ctl.pet.hide()
+        self.ctl.panel.hide()
+        self.ctl.panel.deleteLater()
+        self.ctl.pet.deleteLater()
+        self.ctl.deleteLater()
+        self.pump(0.02)
+
+    def pump(self, duration=0.12):
+        deadline = time.monotonic() + duration
+        while time.monotonic() < deadline:
+            self.app.processEvents()
+            time.sleep(0.002)
+
+    def until(self, condition):
+        deadline = time.monotonic() + 3
+        while not condition() and time.monotonic() < deadline:
+            self.pump(0.02)
+        self.assertTrue(condition())
+
+    def test_assets_and_every_pose(self):
+        art = self.ctl.art
+        self.assertEqual(art.missing + art.issues, [])
+        self.assertEqual(len(art.gif), 4)
+        for emotion in Emotion:
+            self.ctl.pet.anim.emotion(emotion)
+            for state in State:
+                for closed in (True, False):
+                    pic = art.select(emotion, state, 0.32, 0.61, closed)
+                    self.assertFalse(pic.isNull(), (emotion, state))
+                    self.assertTrue(pic.hasAlphaChannel())
+        for state in State:
+            self.ctl.pet.moves.state = state
+            self.assertFalse(self.ctl.pet.grab().isNull())
+        for e in Emotion:
+            frame = art.select(e, State.TALK, 0.25, 0, False).toImage()
+            loud = art.select(e, State.TALK, 0.25, 0.8, False).toImage()
+            self.assertNotEqual(frame, loud, e)
+        self.assertNotEqual(
+            art.select(Emotion.CALM, State.IDLE, 0, 0, True).toImage(),
+            art.select(Emotion.CALM, State.IDLE, 0, 0, False).toImage(),
+        )
+
+    def test_command_history_and_copy(self):
+        self.ctl.panel.entry.setText("/заметка Разобрать физику")
+        self.ctl.panel.send_button.click()
+        self.until(lambda: bool(self.ctl.panel.full))
+        self.ctl.panel.copy.click()
+        self.assertEqual(self.app.clipboard().text(), self.ctl.panel.full)
+        self.assertEqual(self.ctl.memory.notes()[0][1], "Разобрать физику")
+        self.assertEqual(self.ctl.state, ONLINE)
+        self.assertFalse(self.ctl.pet.geometry().intersects(self.ctl.panel.geometry()))
+        journal = Journal(self.ctl.memory, self.ctl.panel)
+        self.assertIn("Разобрать физику", journal.text.toPlainText())
+        journal.deleteLater()
+
+    def test_real_widget_recovers_from_connection_failure(self):
+        with patch("main.ask", side_effect=ConnectionLost("Нет связи с Ollama")):
+            self.ctl.send("Привет")
+            self.until(lambda: self.ctl.state == LOST)
+        self.assertEqual(self.ctl.panel.entry.text(), "Привет")
+        with patch("main.ask", return_value=Reply("Привет!", Emotion.HAPPY)):
+            self.ctl.panel.send_button.click()
+            self.until(lambda: self.ctl.panel.full == "Привет!")
+        self.assertEqual(self.ctl.state, ONLINE)
+        self.assertEqual(self.ctl.pet.anim.mood, Emotion.HAPPY)
+
+    def test_old_worker_cannot_overwrite_new_turn(self):
+        started, release = threading.Event(), threading.Event()
+
+        def wait(*args):
+            started.set()
+            release.wait(2)
+            return Reply("Устаревший ответ")
+
+        with patch("main.ask", side_effect=wait):
+            self.ctl.send("Запрос")
+            self.until(started.is_set)
+            self.ctl.send("Который час?")
+            release.set()
+            self.until(lambda: self.ctl.panel.full.startswith("Сейчас"))
+        self.assertEqual(len(self.ctl.memory.recent()), 1)
+
+    def test_permission_gate_settings_and_menu(self):
+        with self.assertRaises(PermissionError):
+            self.ctl.recorder.start(False)
+        self.assertIsNone(self.ctl.recorder.source)
+        dialog = Preferences(self.ctl.cfg, self.ctl.panel, 1)
+        dialog.widgets["volume"].setValue(32)
+        self.assertEqual(dialog.result_settings().volume, 32)
+        dialog.deleteLater()
+        menu = QMenu()
+        self.ctl.fill_menu(menu)
+        self.assertEqual(
+            len(
+                next(
+                    a.menu() for a in menu.actions() if a.text() == "Проверить эмоции"
+                ).actions()
+            ),
+            11,
+        )
+        self.assertEqual(
+            len(
+                next(
+                    a.menu() for a in menu.actions() if a.text() == "Проверить анимации"
+                ).actions()
+            ),
+            13,
+        )
+        menu.deleteLater()
+
+    def test_panel_fits_small_and_negative_origin_displays(self):
+        from PySide6.QtCore import QRect
+        from unittest.mock import Mock
+
+        for screen_rect, actor in (
+            (QRect(-1280, 0, 1280, 720), QRect(-1230, 340, 280, 280)),
+            (QRect(0, 0, 800, 600), QRect(268, 165, 265, 265)),
+            (QRect(0, 0, 620, 620), QRect(175, 330, 270, 270)),
+            (QRect(0, 0, 640, 480), QRect(12, 115, 285, 285)),
+        ):
+            monitor = Mock()
+            monitor.availableGeometry.return_value = screen_rect
+            self.ctl.panel.follow(actor, monitor)
+            self.assertTrue(screen_rect.contains(self.ctl.panel.geometry()))
+            self.assertFalse(actor.intersects(self.ctl.panel.geometry()))
+
+    def test_panel_anchor_and_long_draft(self):
+        from PySide6.QtCore import Qt
+        from PySide6.QtTest import QTest
+        panel = self.ctl.panel
+        initial = panel.geometry()
+        self.ctl.pet.body.x += 100
+        self.ctl.tick()
+        self.assertEqual(panel.geometry(), initial)
+        panel.entry.setText("строка " * 150)
+        self.assertGreater(panel.height(), initial.height())
+        panel.entry.clear()
+        self.assertEqual(panel.geometry(), initial)
+        QTest.keyClicks(panel.entry, "/")
+        self.assertEqual(panel.entry.text(), "/")
+        QTest.keyClick(panel.entry, Qt.Key.Key_Return, Qt.KeyboardModifier.ShiftModifier)
+        self.assertIn("\n", panel.entry.text())
+
+    def test_wake_requires_name_and_handles_pause(self):
+        ctl = self.ctl
+        with patch.object(ctl, "send") as send:
+            def heard(words):
+                ctl._event(ctl.generation, "whisper", (words, time.monotonic(), 1.0))
+            heard("Который час?")
+            heard("Мониками")
+            send.assert_not_called()
+            heard("Моника, который час?")
+            send.assert_called_once_with("который час?", voice=True)
+            send.reset_mock()
+            heard("Моника!")
+            heard("Расскажи о музыке")
+            send.assert_called_once_with("Расскажи о музыке", voice=True)
+
+    def test_watch_is_optional_and_discards_cancelled_frame(self):
+        ctl = self.ctl
+        with patch.object(ctl, "screen_image", return_value="fake") as capture, patch(
+            "main.ask", return_value=Reply("В цикле пропущено двоеточие.")
+        ):
+            ctl.observe(time.monotonic())
+            capture.assert_not_called()
+            ctl.set_watching(True)
+            ctl.observe(time.monotonic())
+            self.until(lambda: "двоеточие" in ctl.panel.full)
+            capture.assert_called_once()
+            self.assertFalse(ctl.memory.recent())
+            ctl._panel_hidden()
+            self.assertFalse(ctl.panel.watching)
+
+    def test_capture_accepts_success_from_current_qt_audio_enum(self):
+        from enum import Enum
+        from PySide6.QtCore import QByteArray
+
+        # Qt 6.10 вернул другой тип enum с тем же численным NoError.
+        success = Enum("NativeError", {"OK": 0}).OK
+        with (
+            patch("listener.QMediaDevices") as devices,
+            patch("listener.QAudioSource") as make,
+        ):
+            mic = devices.defaultAudioInput.return_value
+            mic.isNull.return_value = False
+            mic.isFormatSupported.return_value = True
+            source = make.return_value
+            source.error.return_value = success
+            io = source.start.return_value
+            io.readAll.return_value = QByteArray(b"\x00\x08" * 1600)
+            self.ctl.recorder.start(True)
+            samples = self.ctl.recorder.stop()
+            self.assertEqual(len(samples), 1600)
+            self.assertGreater(samples.max(), 0.01)
+            source.stop.assert_called_once()
+
+    def test_local_gif_only_pack_keeps_its_own_frames(self):
+        from animation import Artwork
+        import shutil
+
+        directory = Path(self.tmp.name) / "sprites"
+        directory.mkdir()
+        shutil.copyfile(ROOT / "assets" / "talk.gif", directory / "talk.gif")
+        art = Artwork(directory)
+        self.assertEqual(art.talk, [])
+        self.assertEqual(len(art.gif), 4)
+        self.assertFalse(
+            art.select(Emotion.CALM, State.TALK, 0.24, 0.8, False).isNull()
+        )

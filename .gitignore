@@ -1,0 +1,13 @@
+.venv/
+.idea/
+__pycache__/
+build/
+dist/
+*.pyc
+*.exe
+*.zip
+*.log
+.env
+.env.*
+*.pem
+*.key

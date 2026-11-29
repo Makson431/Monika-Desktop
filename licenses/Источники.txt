@@ -1,0 +1,25 @@
+Capri Desktop
+Copyright 2026 Lachy. Изученная ревизия 0c914889099684cf0f5808e8331dbe991f3cc1b8.
+https://github.com/lachydotmcg/capri-desktop/tree/0c914889099684cf0f5808e8331dbe991f3cc1b8
+Полный текст PolyForm Noncommercial License 1.0.0 и Required Notice сохранены в Capri-Desktop.md.
+Для архитектурного сравнения использованы app/Capri.cs, app/Ledges.cs, app/Roam.cs, app/Animations.cs.
+Реализация на Python использует собственную физическую модель и кадры пользователя.
+
+Monika Desktop
+Основа проекта — пользовательская сборка Monika_Talk_Update.zip. Переработаны её окно PySide6,
+модель центра и нижней границы спрайта, перетаскивание и переходы между состояниями.
+Спрайты получены от пользователя в Monika_Talk_Update.zip и Monika_All_Emotions.zip.
+Их происхождение и разрешение на дальнейшую публикацию не устанавливались.
+Символы и элементы терминального интерфейса нарисованы программно для этого приложения.
+
+Моника и Doki Doki Literature Club принадлежат Team Salvato. Это личный неофициальный
+фан-проект. В правилах Team Salvato есть отдельные ограничения для публикации официальных
+ресурсов и генеративного изображения персонажей, включая реплики и голос в фан-играх.
+Передача проекта владельцу предоставленных файлов не предоставляет прав на публичный релиз.
+https://teamsalvato.com/ip-guidelines
+https://ddlc.moe
+
+PySide6 / Qt, PyWin32, Faster-Whisper, CTranslate2, PyAV / FFmpeg, Edge TTS, Pillow,
+NumPy, httpx, truststore, PyInstaller, Piper и модели поставляются по условиям своих правообладателей.
+В архив исходников включены код проекта, графика пользователя, тесты и документация.
+

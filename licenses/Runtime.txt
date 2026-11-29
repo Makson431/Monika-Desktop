@@ -1,0 +1,14 @@
+Переносимая сборка содержит неизменённые динамические библиотеки. В _internal рядом с ними размещаются метаданные пакетов и поставляемые авторами тексты лицензий в каталогах *.dist-info. Конкретные версии зависимостей зафиксированы в uv.lock архива исходников. В _internal/licenses находятся лицензия Capri Desktop и уведомления о ресурсах.
+
+CPython — https://www.python.org/downloads/release/python-31210/
+Qt и PySide6 — https://download.qt.io/archive/qt/6.10/6.10.3/ и https://code.qt.io/cgit/pyside/pyside-setup.git/?h=v6.10.3
+FFmpeg — https://ffmpeg.org/download.html
+PyAV — https://github.com/PyAV-Org/PyAV
+Piper — https://github.com/OHF-Voice/piper1-gpl и https://pypi.org/project/piper-tts/1.4.2/#files
+eSpeak NG — https://github.com/espeak-ng/espeak-ng
+CTranslate2 — https://github.com/OpenNMT/CTranslate2
+ONNX Runtime — https://github.com/microsoft/onnxruntime
+Faster-Whisper — https://github.com/SYSTRAN/faster-whisper
+PyInstaller и исключение лицензии для загрузчика — https://pyinstaller.org/en/stable/license.html
+
+Модели Ollama, Whisper и файлы пользовательского голоса распространяются отдельно по условиям их авторов.

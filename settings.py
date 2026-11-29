@@ -1,0 +1,80 @@
+import json
+import os
+import sys
+import tempfile
+from dataclasses import asdict, dataclass, fields
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+EXTERNAL = (
+    Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else ROOT
+)
+DATA = (
+    Path(os.environ.get("LOCALAPPDATA", Path.home() / ".local" / "share"))
+    / "MonikaDesktop"
+)
+MODEL = "qwen2.5:7b"
+OLLAMA = "http://localhost:11434"
+EDGE_VOICE = "ru-RU-SvetlanaNeural"
+
+
+@dataclass
+class Settings:
+    size: int = 270
+    volume: int = 75
+    rate: int = 0
+    glitches: int = 28
+    motion: bool = True
+    wake_enabled: bool = False
+    microphone_id: str = ""
+    tts: bool = True
+    device: str = "cpu"
+    speech_model: str = "small"
+    assets: str = ""
+    piper_model: str = ""
+    music: str = ""
+
+    @property
+    def assets_path(self):
+        if self.assets:
+            return Path(self.assets)
+        adjacent = EXTERNAL / "assets"
+        return adjacent if adjacent.is_dir() else ROOT / "assets"
+
+    @classmethod
+    def load(cls, directory=DATA):
+        cfg = cls()
+        try:
+            raw = json.loads((directory / "settings.json").read_text("utf-8"))
+        except (OSError, UnicodeError, ValueError):
+            return cfg
+        if not isinstance(raw, dict):
+            return cfg
+        for f in fields(cfg):
+            value = raw.get(f.name)
+            if type(value) is type(getattr(cfg, f.name)):
+                setattr(cfg, f.name, value)
+        for name, low, high in (
+            ("size", 100, 520),
+            ("rate", -45, 75),
+            ("volume", 0, 100),
+            ("glitches", 0, 100),
+        ):
+            setattr(cfg, name, min(high, max(low, getattr(cfg, name))))
+        if cfg.device not in {"cpu", "cuda"}:
+            cfg.device = "cpu"
+        if cfg.speech_model not in {"small", "medium"}:
+            cfg.speech_model = "small"
+        return cfg
+
+    def save(self, directory=DATA):
+        directory.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(
+            "w", encoding="utf-8", dir=directory, delete=False
+        ) as stream:
+            temp = Path(stream.name)
+            json.dump(asdict(self), stream, indent=2, ensure_ascii=False)
+        try:
+            temp.replace(directory / "settings.json")
+        finally:
+            temp.unlink(missing_ok=True)

@@ -1,0 +1,571 @@
+from collections import deque
+import sys
+import threading
+import time
+from dataclasses import replace
+
+from PySide6.QtCore import QBuffer, QIODevice, QObject, Qt, QTimer
+from PySide6.QtGui import QCursor
+from PySide6.QtWidgets import QApplication, QDialog, QMenu, QSystemTrayIcon
+
+from actions import run_command
+from animation import Animator, Artwork
+from brain import ConnectionLost, ask
+from character import Character
+from dialogs import Journal, Preferences
+from emotions import Emotion, NAMES
+from interface import (
+    GENERATE,
+    LISTEN,
+    LOST,
+    ONLINE,
+    PROCESS,
+    SLEEP,
+    SPEAK,
+    ReplyPanel,
+    app_icon,
+)
+from jobs import Workers
+from listener import Recorder, Transcriber, WAKE
+from memory import Memory
+from movement import State
+from settings import DATA, ROOT, Settings
+from voice import Player, synthesize
+
+
+class Assistant(QObject):
+    def __init__(self, app, cfg=None, memory=None):
+        super().__init__(app)
+        self.app = app
+        self.cfg = cfg or Settings.load()
+        self.memory = memory or Memory(DATA / "memory.sqlite3")
+        self.art = Artwork(self.cfg.assets_path)
+        self.pet = Character(self.cfg, self.art, app.primaryScreen())
+        self.panel = ReplyPanel(self.cfg)
+        self.player = Player(self)
+        self.recorder = Recorder(self)
+        self.whisper = Transcriber()
+        self.workers = Workers()
+        self.workers.event.connect(self._event, Qt.ConnectionType.QueuedConnection)
+        self.cancel = threading.Event()
+        self.generation = 0
+        self.question = ""
+        self.reply = None
+        self.busy = False
+        self.concealed = False
+        self.menu_open = False
+        self.wake_deadline = 0
+        self.decoding = False
+        self.pending_voice = deque(maxlen=2)
+        self.mic_fault = False
+        self.screen_job = False
+        self.next_screen = 0
+        self.anchor = None
+        self.closing = False
+        self.state = ONLINE
+        self.pet.clicked.connect(lambda: self.open_chat(True))
+        self.pet.menuRequested.connect(self.menu)
+        self.panel.submit.connect(self.send)
+        self.panel.contentChanged.connect(self.layout_panel)
+        self.panel.settings.connect(self.preferences)
+        self.panel.history.connect(self.journal)
+        self.panel.stopAudio.connect(self.interrupt)
+        self.panel.hidden.connect(self._panel_hidden)
+        self.player.started.connect(self._speaking)
+        self.player.finished.connect(self._spoken)
+        self.player.failed.connect(lambda msg: self.audio_failed(msg))
+        self.recorder.utterance.connect(self.heard)
+        self.recorder.failed.connect(
+            self.microphone_error, Qt.ConnectionType.QueuedConnection
+        )
+        self.tray = QSystemTrayIcon(app_icon(), self)
+        self.tray.setToolTip("Моника · настольный помощник")
+        self.tray.activated.connect(self.tray_activated)
+        self.traymenu = QMenu()
+        self.traymenu.aboutToShow.connect(lambda: self.fill_menu(self.traymenu))
+        self.tray.setContextMenu(self.traymenu)
+        self.tray.show()
+        self.timer = QTimer(self)
+        self.timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self.timer.timeout.connect(self.tick)
+        self.last = self.ui_last = time.monotonic()
+        self.pet.show()
+        self.open_chat()
+        self.status(ONLINE)
+        self.report_assets()
+        self.timer.start(17)
+        self.update_tray()
+        self.app.aboutToQuit.connect(self.shutdown)
+
+    def report_assets(self):
+        if self.art.missing or self.art.issues:
+            names = list(dict.fromkeys(self.art.missing + self.art.issues))
+            self.panel.notice_text(
+                "Проверь файлы в папке спрайтов: " + ", ".join(names)
+            )
+
+    def open_chat(self, focus=False):
+        self.concealed = False
+        self.pet.show()
+        if not self.pet.chat_visible:
+            self.pet.chat_visible = True
+            self.pet.refresh_world()
+            self.pet.render_geometry()
+        if not self.panel.isVisible() or self.anchor is None:
+            self.pet.make_panel_space()
+            self.anchor = self.pet.geometry()
+            self.layout_panel()
+        self.panel.reveal(focus)
+        self.pet.moves.touch()
+
+    def layout_panel(self):
+        if self.anchor is not None:
+            self.panel.follow(self.anchor, self.panel.screen() if self.panel.isVisible()
+                              else self.pet.screen_ref)
+
+    def _panel_hidden(self):
+        self.pet.chat_visible = False
+        self.set_watching(False)
+
+    def status(self, value):
+        self.state = value
+        self.panel.set_status(value)
+        self.pet.moves.social = {
+            PROCESS: State.THINK,
+            GENERATE: State.THINK,
+            SPEAK: State.TALK,
+            LISTEN: State.IDLE,
+        }.get(value)
+
+    def interrupt(self):
+        self.cancel.set()
+        self.cancel = threading.Event()
+        self.generation += 1
+        self.busy = False
+        self.wake_deadline = 0
+        self.decoding = self.screen_job = False
+        self.pending_voice.clear()
+        self.recorder.stop(discard=True)
+        self.player.stop()
+        self.pet.moves.preview = None
+        self.pet.moves.touch()
+        self.panel.notice_text("")
+        self.status(ONLINE)
+
+    def send(self, text, voice=False):
+        text = text.strip()
+        if len(text) > 5000:
+            self.panel.notice_text("В одном сообщении помещается до 5000 символов.")
+            return
+        if not text:
+            return
+        self.interrupt()
+        self.open_chat()
+        self.panel.question = text
+        if not voice:
+            self.panel.entry.clear()
+        self.layout_panel()
+        self.panel.notice_text("")
+        self.question = text
+        self.reply = None
+        self.busy = True
+        self.status(PROCESS)
+        cfg, memory = self.cfg, self.memory
+        job, token = self.generation, self.cancel
+
+        picture = None
+        if self.panel.watching and not text.startswith("/"):
+            try:
+                picture = self.screen_image()
+            except OSError as exc:
+                self.busy = False
+                self.status(ONLINE)
+                self.panel.notice_text(str(exc))
+                return
+        self.screen_job = bool(picture)
+        self.next_screen = time.monotonic() + 60
+
+        def generate():
+            local = run_command(text, cfg, memory)
+            if local is not None:
+                return local
+            return ask(
+                text,
+                memory.context(),
+                lambda: self.workers.event.emit(job, "generating", None),
+                token,
+                **({"image": picture} if picture else {}),
+            )
+
+        self.workers.submit("brain", job, token, generate)
+
+    def _event(self, job, kind, result):
+        if self.closing or job != self.generation:
+            return
+        if kind == "generating":
+            self.status(GENERATE)
+        elif kind == "brain":
+            self.reply = result
+            if not self.screen_job:
+                self.memory.turn(self.question, result.text)
+            self.pet.set_mood(result.emotion)
+            self.pet.moves.seated = result.pose == "sit"
+            self.panel.show_answer(result.text)
+            if self.cfg.tts and (not self.screen_job or self.cfg.piper_model):
+                self.status(GENERATE)
+                rate, model, token = self.cfg.rate, self.cfg.piper_model, self.cancel
+                self.workers.submit(
+                    "voice",
+                    job,
+                    token,
+                    lambda: synthesize(result.text, rate, model, token),
+                )
+            else:
+                self._spoken()
+        elif kind == "voice":
+            self.player.play(result, self.cfg.volume)
+        elif kind == "screen":
+            self.screen_job = self.busy = False
+            self.status(ONLINE)
+            if self.panel.watching and not self.panel.entry.text().strip():
+                self.panel.question = ""
+                self.panel.show_answer(result.text)
+        elif kind == "whisper":
+            self.decoding = False
+            transcript, ended, duration = result
+            match = WAKE.match(transcript)
+            if match:
+                query = transcript[match.end():].strip()
+                if not query:
+                    self.wake_deadline = time.monotonic() + 8
+                    self.status(LISTEN)
+            elif self.wake_deadline and ended - duration <= self.wake_deadline:
+                query = transcript
+            else:
+                query = ""
+            if query:
+                self.send(query, voice=True)
+            elif self.pending_voice:
+                self.heard(*self.pending_voice.popleft())
+        elif kind == "error":
+            lane, exc = result
+            if lane == "voice":
+                self.audio_failed(str(exc))
+            else:
+                if lane == "whisper":
+                    self.microphone_error(str(exc))
+                    return
+                if self.screen_job:
+                    self.set_watching(False)
+                self.busy = False
+                self.status(LOST if isinstance(exc, ConnectionLost) else ONLINE)
+                self.pet.set_mood(Emotion.REGRET, 3)
+                message = str(exc) or type(exc).__name__
+                self.panel.notice_text(message[:330])
+                if lane == "brain":
+                    self.panel.entry.setText(self.question)
+                    self.panel.entry.selectAll()
+
+    def _speaking(self):
+        self.pet.moves.preview = None
+        self.status(SPEAK)
+
+    def _spoken(self):
+        self.busy = self.screen_job = False
+        self.status(ONLINE)
+        if self.reply:
+            if self.reply.animation != "IDLE":
+                self.pet.moves.demonstrate(State(self.reply.animation))
+            else:
+                self.pet.moves.enter(
+                    State.SIT if self.pet.moves.seated else State.IDLE, 3.0
+                )
+
+    def audio_failed(self, message):
+        self._spoken()
+        self.panel.notice_text(
+            "Ответ доступен в тексте. Ошибка озвучки: " + message[:155]
+        )
+
+    def microphone_error(self, message):
+        self.interrupt()
+        self.mic_fault = True
+        self.panel.notice_text("Микрофон: " + message[:240])
+        self.update_tray()
+
+    def heard(self, samples, ended):
+        if self.busy or self.concealed or not self.cfg.wake_enabled or self.mic_fault:
+            return
+        if self.decoding:
+            self.pending_voice.append((samples, ended))
+            return
+        self.decoding = True
+        device, token, model = self.cfg.device, self.cancel, self.cfg.speech_model
+        self.workers.submit("whisper", self.generation, token, lambda: (
+            self.whisper.recognize(samples, device, token, model), ended, len(samples) / 16000
+        ))
+
+    def listen(self, now):
+        if self.busy or self.concealed or self.app.activeModalWidget() or self.menu_open:
+            return
+        if not self.cfg.wake_enabled or self.mic_fault:
+            return
+        if not self.recorder.source:
+            try:
+                self.recorder.start(True, self.cfg.microphone_id, streaming=True)
+            except (OSError, RuntimeError) as exc:
+                self.microphone_error(str(exc))
+        if self.wake_deadline and now > self.wake_deadline and not self.decoding and not (
+            self.recorder.source and self.recorder.gate.frames
+        ):
+            self.wake_deadline = 0
+            self.status(ONLINE)
+
+    def update_tray(self):
+        mic = "ошибка микрофона" if self.mic_fault else (
+            "жду «Моника»" if self.cfg.wake_enabled else "микрофон выключен"
+        )
+        self.tray.setToolTip("Моника · " + mic + (" · Слежка" if self.panel.watching else ""))
+
+    def set_watching(self, enabled):
+        if self.screen_job:
+            self.interrupt()
+        self.panel.watching = enabled
+        self.panel.set_status(self.state)
+        self.update_tray()
+        if enabled:
+            self.open_chat()
+            self.next_screen = 0
+
+    def screen_image(self):
+        screen = self.app.screenAt(QCursor.pos()) or self.app.primaryScreen()
+        shot = screen.grabWindow(0)
+        if shot.isNull():
+            raise OSError("Не удалось получить снимок экрана.")
+        if shot.width() > 1600:
+            shot = shot.scaledToWidth(1600, Qt.TransformationMode.SmoothTransformation)
+        buffer = QBuffer()
+        buffer.open(QIODevice.OpenModeFlag.WriteOnly)
+        if not shot.save(buffer, "JPEG", 88):
+            raise OSError("Не удалось подготовить снимок экрана.")
+        return bytes(buffer.data().toBase64()).decode("ascii")
+
+    def observe(self, now):
+        if (not self.panel.watching or now < self.next_screen or self.busy
+            or self.menu_open or self.app.activeModalWidget() or self.decoding
+            or self.wake_deadline or self.panel.entry.text().strip()):
+            return
+        self.next_screen = now + 60
+        try:
+            picture = self.screen_image()
+        except OSError as exc:
+            self.set_watching(False)
+            self.panel.notice_text(str(exc))
+            return
+        self.interrupt()
+        self.screen_job = self.busy = True
+        self.status(PROCESS)
+        token = self.cancel
+        prompt = ("Коротко прокомментируй происходящее на рабочем столе. "
+                  "Если видна конкретная ошибка в коде, укажи фрагмент и предложи исправление. "
+                  "Если текст неразборчив, скажи об этом. Не повторяй личные данные.")
+        self.workers.submit("screen", self.generation, token,
+                            lambda: ask(prompt, [], lambda: None, token, image=picture))
+
+    def tick(self):
+        now = time.monotonic()
+        dt = min(now - self.last, 0.25)
+        self.last = now
+        self.listen(now)
+        if self.concealed:
+            return
+        self.pet.freeze = (
+            self.menu_open
+            or self.app.activeModalWidget() is not None
+            or self.panel.isVisible()
+        )
+        level = self.player.level()
+        self.pet.tick(dt, min(1.0, level * 4.2))
+        if not self.busy and self.state in (ONLINE, SLEEP):
+            idle = SLEEP if self.pet.moves.state == State.SLEEP else ONLINE
+            if self.state != idle:
+                self.status(idle)
+        if self.panel.isVisible():
+            self.observe(now)
+            if now - self.ui_last >= 0.033:
+                self.panel.update_ui(level)
+                self.ui_last = now
+
+    def preferences(self, tab=0):
+        if self.recorder.source:
+            self.interrupt()
+        dialog = Preferences(
+            self.cfg, self.panel if self.panel.isVisible() else self.pet, tab
+        )
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            try:
+                self.apply_settings(dialog.result_settings())
+            except (OSError, ValueError) as exc:
+                self.open_chat()
+                self.panel.notice_text(str(exc))
+        dialog.deleteLater()
+
+    def apply_settings(self, cfg):
+        art = None
+        if self.cfg.assets != cfg.assets:
+            if not cfg.assets_path.is_dir():
+                raise ValueError("Папка спрайтов не найдена.")
+            art = Artwork(cfg.assets_path)
+        if (self.cfg.microphone_id != cfg.microphone_id or self.cfg.device != cfg.device
+            or self.cfg.speech_model != cfg.speech_model
+            or self.cfg.wake_enabled != cfg.wake_enabled or self.cfg.tts and not cfg.tts and self.busy):
+            self.interrupt()
+        cfg.save()
+        self.pet.cfg = self.panel.cfg = self.cfg = cfg
+        if art:
+            self.pet.anim = Animator(art)
+            self.art = art
+            self.report_assets()
+        self.player.output.setVolume(cfg.volume / 100)
+        self.pet.refresh_world()
+        if not cfg.motion:
+            self.pet.body.target = self.pet.body.vx = 0
+        self.mic_fault = False
+        self.update_tray()
+
+    def journal(self):
+        if self.recorder.source:
+            self.interrupt()
+        d = Journal(self.memory, self.panel if self.panel.isVisible() else self.pet)
+        d.exec()
+        d.deleteLater()
+
+    def demonstrate(self, state):
+        self.concealed = False
+        self.pet.show()
+        self.interrupt()
+        self.pet.moves.demonstrate(state)
+        if state == State.TRIP:
+            self.pet.set_mood(Emotion.SURPRISED, 1.2)
+        elif state == State.TALK:
+            # Для проверки рта используется короткая настоящая озвучка.
+            self.busy = True
+            self.reply = None
+            self.status(GENERATE)
+            token = self.cancel
+            rate, model = self.cfg.rate, self.cfg.piper_model
+            self.workers.submit(
+                "voice",
+                self.generation,
+                token,
+                lambda: synthesize(
+                    "Проверка голоса. Раз, два, три.", rate, model, token
+                ),
+            )
+
+    def menu(self, pos):
+        self.menu_open = True
+        menu = QMenu(self.pet)
+        self.fill_menu(menu)
+        try:
+            menu.exec(pos)
+        finally:
+            self.menu_open = False
+            menu.deleteLater()
+
+    def fill_menu(self, menu):
+        menu.clear()
+        menu.action_refs = []
+        menu.addAction("Микрофон и голосовой вызов…", lambda: self.preferences(1))
+        menu.addAction("Написать сообщение", lambda: self.open_chat(True))
+        menu.addAction("История разговоров", self.journal)
+        menu.addSeparator()
+        menu.addAction("Настройки", lambda: self.preferences(0))
+        menu.addAction("Размер Моники…", lambda: self.preferences(2))
+        menu.addAction("Голос и громкость…", lambda: self.preferences(1))
+        menu.addAction("Интенсивность глитчей…", lambda: self.preferences(2))
+
+        def toggle(title, checked, fn):
+            act = menu.addAction(title)
+            act.setCheckable(True)
+            act.setChecked(checked)
+            act.triggered.connect(fn)
+
+        toggle(
+            "Отключить визуальные эффекты",
+            self.cfg.glitches == 0,
+            lambda on: self.apply_settings(replace(self.cfg, glitches=0 if on else 28)),
+        )
+        toggle(
+            "Отключить самостоятельное движение",
+            not self.cfg.motion,
+            lambda on: self.apply_settings(replace(self.cfg, motion=not on)),
+        )
+        toggle("Слежка · комментировать экран", self.panel.watching, self.set_watching)
+        menu.addSeparator()
+        emotions = menu.addMenu("Проверить эмоции")
+        for e in Emotion:
+            emotions.addAction(
+                NAMES[e], lambda checked=False, m=e: self.pet.set_mood(m, 5)
+            )
+        animations = menu.addMenu("Проверить анимации")
+        for s in State:
+            animations.addAction(
+                s.value, lambda checked=False, v=s: self.demonstrate(v)
+            )
+        menu.addAction("Проверить спотыкание", lambda: self.demonstrate(State.TRIP))
+        menu.addSeparator()
+        if self.concealed:
+            menu.addAction("Показать Монику", self.open_chat)
+        else:
+            menu.addAction("Скрыть Монику", self.hide_pet)
+        menu.addAction("Закрыть приложение", self.app.quit)
+        menu.action_refs = (
+            menu.actions()
+        )  # Сохраняем обёртки QAction на время жизни меню.
+
+    def hide_pet(self):
+        self.interrupt()
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            self.open_chat()
+            self.panel.notice_text("Системный трей недоступен.")
+            return
+        self.set_watching(False)
+        self.concealed = True
+        self.pet.chat_visible = False
+        self.pet.hide()
+        self.panel.hide()
+
+    def tray_activated(self, reason):
+        if reason in (
+            QSystemTrayIcon.ActivationReason.Trigger,
+            QSystemTrayIcon.ActivationReason.DoubleClick,
+        ):
+            self.open_chat(True)
+
+    def shutdown(self):
+        self.closing = True
+        self.timer.stop()
+        self.workers.closed.set()
+        self.cancel.set()
+        self.recorder.stop(discard=True)
+        self.player.stop()
+        self.tray.hide()
+
+
+def main():
+    import truststore
+
+    truststore.inject_into_ssl()
+    app = QApplication(sys.argv)
+    app.setApplicationName("Monika Desktop")
+    app.setQuitOnLastWindowClosed(False)
+    app.setWindowIcon(app_icon())
+    app.setStyle("Fusion")
+    app.setStyleSheet((ROOT / "styles.qss").read_text("utf-8"))
+    app.assistant = Assistant(app)
+    return app.exec()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

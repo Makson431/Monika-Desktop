@@ -1,0 +1,19 @@
+[project]
+name = "monika-desktop"
+version = "1.0.0"
+description = "Русскоязычный настольный помощник для Windows"
+requires-python = ">=3.11,<3.13"
+dependencies = [
+  "PySide6>=6.8,<6.11", "httpx>=0.27,<0.29", "numpy>=1.26,<3",
+  "faster-whisper>=1.2,<2", "edge-tts>=7.2,<8", "av>=14,<19",
+  "pillow>=11,<14", "truststore>=0.10,<1",
+  "pywin32>=308; sys_platform == 'win32'",
+]
+
+[project.optional-dependencies]
+build = ["pyinstaller>=6.12,<7"]
+piper = ["piper-tts>=1.3,<1.5"]
+
+[tool.uv]
+package = false
+

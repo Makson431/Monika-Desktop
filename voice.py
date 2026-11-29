@@ -1,0 +1,215 @@
+import asyncio
+import io
+import threading
+import wave
+from urllib.request import getproxies
+from dataclasses import dataclass
+from pathlib import Path
+
+import numpy as np
+from PySide6.QtCore import QByteArray, QBuffer, QIODevice, QObject, QUrl, Signal
+from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer, QMediaDevices
+
+from jobs import cancellable
+from settings import EDGE_VOICE
+
+
+@dataclass
+class Speech:
+    wave: bytes
+    levels: np.ndarray
+    interval: float = 0.020
+
+
+def pack_speech(pcm, sample_rate):
+    samples = np.asarray(pcm, dtype="<i2").reshape(-1)
+    if not len(samples):
+        raise ValueError("Сервис вернул пустой звук.")
+    width = max(1, round(sample_rate * 0.020))
+    padded = np.pad(samples.astype(np.float32) / 32768, (0, (-len(samples)) % width))
+    rms = np.sqrt(np.mean(padded.reshape(-1, width) ** 2, axis=1))
+    # RMS относительно полной шкалы PCM. Усиление визуализации применяется при отрисовке.
+    levels = rms
+    out = io.BytesIO()
+    with wave.open(out, "wb") as wav:
+        wav.setparams((1, 2, sample_rate, 0, "NONE", ""))
+        wav.writeframes(samples.tobytes())
+    return Speech(out.getvalue(), levels, width / sample_rate)
+
+
+def decode_mp3(raw):
+    import av
+
+    resample = av.AudioResampler(format="s16", layout="mono", rate=24000)
+    parts = []
+    with av.open(io.BytesIO(raw)) as container:
+        for frame in container.decode(audio=0):
+            parts.extend(
+                chunk.to_ndarray().reshape(-1) for chunk in resample.resample(frame)
+            )
+        parts.extend(
+            chunk.to_ndarray().reshape(-1) for chunk in resample.resample(None)
+        )
+    if not parts:
+        raise ValueError("В ответе синтезатора отсутствует аудиодорожка.")
+    return pack_speech(np.concatenate(parts), 24000)
+
+
+async def edge_audio(text, rate, cancel):
+    import edge_tts
+
+    async def collect():
+        stream = edge_tts.Communicate(
+            text,
+            EDGE_VOICE,
+            rate=f"{rate:+d}%",
+            connect_timeout=8,
+            receive_timeout=35,
+            proxy=getproxies().get("https"),
+        )
+        raw = bytearray()
+        async for item in stream.stream():
+            if item["type"] == "audio":
+                raw.extend(item["data"])
+        return bytes(raw)
+
+    for attempt in range(2):
+        try:
+            return await cancellable(collect(), cancel)
+        except edge_tts.exceptions.NoAudioReceived:
+            if attempt:
+                raise OSError(
+                    "Edge TTS не вернул звук. Проверь подключение или выбери локальный голос."
+                )
+            await cancellable(asyncio.sleep(0.4), cancel)
+
+
+def windows_audio(text, rate, cancel):
+    import pythoncom
+    from win32com.client import Dispatch
+
+    pythoncom.CoInitialize()
+    try:
+        voice = Dispatch("SAPI.SpVoice")
+        voices = voice.GetVoices("Language=419")
+        if voices.Count:
+            voice.Voice = voices.Item(0)
+        stream = Dispatch("SAPI.SpMemoryStream")
+        fmt = Dispatch("SAPI.SpAudioFormat")
+        fmt.Type = 22  # SAFT22kHz16BitMono
+        stream.Format = fmt
+        voice.AudioOutputStream = stream
+        voice.Rate = round(rate / 10)
+        voice.Speak(text, 17)  # asynchronous, literal text
+        while not voice.WaitUntilDone(80):
+            if cancel.is_set():
+                voice.Speak("", 3)
+                raise InterruptedError
+        pcm = np.frombuffer(bytes(stream.GetData()), dtype="<i2")
+        return pack_speech(pcm, 22050)
+    finally:
+        pythoncom.CoUninitialize()
+
+
+def synthesize(text, rate, model_path, cancel: threading.Event):
+    if cancel.is_set():
+        raise InterruptedError
+    if model_path:
+        try:
+            from piper import PiperVoice, SynthesisConfig
+        except ImportError as exc:
+            raise ValueError(
+                "Установи дополнение Piper по инструкции README или очисти поле локального голоса."
+            ) from exc
+
+        path = Path(model_path)
+        if (
+            path.suffix.lower() != ".onnx"
+            or not path.is_file()
+            or not Path(str(path) + ".json").is_file()
+        ):
+            raise ValueError("Для Piper выбери файл .onnx с соседним .onnx.json.")
+        voice = PiperVoice.load(path)
+        chunks = []
+        config = SynthesisConfig(length_scale=1 / (1 + rate / 100))
+        for chunk in voice.synthesize(text, syn_config=config):
+            if cancel.is_set():
+                raise InterruptedError
+            chunks.append(chunk.audio_int16_array)
+        if not chunks:
+            raise ValueError("Локальный голос вернул пустой звук.")
+        return pack_speech(np.concatenate(chunks), voice.config.sample_rate)
+    try:
+        raw = asyncio.run(edge_audio(text, rate, cancel))
+        if cancel.is_set():
+            raise InterruptedError
+        return decode_mp3(raw)
+    except InterruptedError:
+        raise
+    except Exception:
+        if cancel.is_set():
+            raise InterruptedError
+        return windows_audio(text, rate, cancel)
+
+
+class Player(QObject):
+    finished = Signal()
+    failed = Signal(str)
+    started = Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.output = QAudioOutput(self)
+        self.player = QMediaPlayer(self)
+        self.player.setAudioOutput(self.output)
+        self.player.mediaStatusChanged.connect(self._status)
+        self.player.playbackStateChanged.connect(self._playback)
+        self.player.errorOccurred.connect(self._error)
+        self.buffer = self.speech = None
+
+    def play(self, speech, volume):
+        self.stop()
+        if QMediaDevices.defaultAudioOutput().isNull():
+            self.failed.emit("Устройство вывода звука не найдено.")
+            return
+        self.speech = speech
+        self.output.setVolume(volume / 100)
+        self.buffer = QBuffer(self)
+        self.buffer.setData(QByteArray(speech.wave))
+        self.buffer.open(QIODevice.OpenModeFlag.ReadOnly)
+        self.player.setSourceDevice(self.buffer, QUrl("voice.wav"))
+        self.player.play()
+
+    def level(self):
+        if (
+            self.speech is None
+            or self.player.playbackState() != QMediaPlayer.PlaybackState.PlayingState
+        ):
+            return 0.0
+        index = int(self.player.position() / 1000 / self.speech.interval)
+        if index >= len(self.speech.levels):
+            return 0.0
+        return float(self.speech.levels[index]) * self.output.volume()
+
+    def stop(self):
+        self.speech = None
+        self.player.stop()
+        self.player.setSource(QUrl())
+        if self.buffer:
+            self.buffer.close()
+            self.buffer.deleteLater()
+            self.buffer = None
+
+    def _playback(self, state):
+        if self.speech and state == QMediaPlayer.PlaybackState.PlayingState:
+            self.started.emit()
+
+    def _status(self, status):
+        if self.speech and status == QMediaPlayer.MediaStatus.EndOfMedia:
+            self.stop()
+            self.finished.emit()
+
+    def _error(self, error, message):
+        if self.speech and error != QMediaPlayer.Error.NoError:
+            self.stop()
+            self.failed.emit(message or "Устройство воспроизведения недоступно.")
