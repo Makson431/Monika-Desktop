@@ -105,6 +105,66 @@ class NativeInterface(unittest.TestCase):
         self.assertEqual(self.ctl.state, ONLINE)
         self.assertEqual(self.ctl.pet.anim.mood, Emotion.HAPPY)
 
+    def test_code_command_creates_file_and_opens_pycharm_from_chat(self):
+        from file_editor import CreatedCode
+        from project_packages import ProjectEnvironment
+
+        path = Path(self.tmp.name) / "calculator.py"
+
+        def create(task, cancel, generating):
+            self.assertFalse(cancel.is_set())
+            generating()
+            content = "def add(a, b):\n    return a + b\n"
+            path.write_text(content, encoding="utf-8")
+            return CreatedCode(path, content)
+
+        self.ctl.set_watching(True)
+        with patch("actions.create_python_file", side_effect=create), patch(
+            "actions.open_pycharm"
+        ) as open_ide, patch("actions.prepare_project", return_value=ProjectEnvironment(
+            path.parent, path.parent / ".venv" / "Scripts" / "python.exe"
+        )), patch("main.ask", side_effect=AssertionError("Это локальная команда")), patch.object(
+            self.ctl, "screen_image", side_effect=AssertionError("Снимок не нужен для создания кода")
+        ):
+            self.ctl.panel.entry.setText("Напиши код для калькулятора")
+            self.ctl.panel.send_button.click()
+            self.until(lambda: str(path) in self.ctl.panel.full)
+        self.assertEqual(self.ctl.state, ONLINE)
+        self.assertTrue(path.is_file())
+        open_ide.assert_called_once_with(path)
+        self.assertIn(str(path), self.ctl.memory.recent()[0][3])
+
+    def test_file_command_writes_from_chat_without_screen_capture_or_confirmation(self):
+        path = Path(self.tmp.name) / "Папка" / "текст.txt"
+        self.ctl.set_watching(True)
+        with patch.object(self.ctl, "screen_image", side_effect=AssertionError("Снимок не нужен")), patch(
+            "file_editor.review", side_effect=AssertionError("Подтверждение не требуется")
+        ):
+            self.ctl.send(f'Запиши в файл "{path}": Новый текст')
+            self.until(lambda: str(path) in self.ctl.panel.full)
+        self.assertEqual(path.read_text("utf-8"), "Новый текст")
+        self.assertEqual(self.ctl.state, ONLINE)
+
+    def test_package_command_reports_progress_without_capturing_screen(self):
+        from project_packages import ProjectEnvironment
+
+        root = Path(self.tmp.name)
+
+        def setup(target, cancel, progress):
+            self.assertEqual(target, root)
+            self.assertFalse(cancel.is_set())
+            progress("Устанавливаю pygame…")
+            return ProjectEnvironment(root, root / ".venv" / "Scripts" / "python.exe", ("pygame",))
+
+        self.ctl.set_watching(True)
+        with patch("actions.prepare_project", side_effect=setup), patch.object(
+            self.ctl, "screen_image", side_effect=AssertionError("Снимок не нужен")
+        ):
+            self.ctl.send(f'Установи зависимости для проекта "{root}"')
+            self.until(lambda: "Пакеты готовы: pygame" in self.ctl.panel.full)
+        self.assertEqual(self.ctl.state, ONLINE)
+        self.assertFalse(self.ctl.panel.notice.isVisible())
+
     def test_old_worker_cannot_overwrite_new_turn(self):
         started, release = threading.Event(), threading.Event()
 

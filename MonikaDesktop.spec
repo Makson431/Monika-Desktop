@@ -3,6 +3,7 @@ import sys
 from pathlib import Path
 from importlib.util import find_spec
 from PyInstaller.utils.hooks import collect_all, copy_metadata
+from uv import find_uv_bin
 
 project = Path(SPECPATH)
 datas = [(str(project / "assets"), "assets"),
@@ -10,7 +11,7 @@ datas = [(str(project / "assets"), "assets"),
          (str(project / "styles.qss"), "."),
          (str(project / "screen_text.ps1"), "."),
          (str(project / "README.md"), ".")]
-binaries = []
+binaries = [(str(find_uv_bin()), "tools")]
 hidden = ["win32com.client", "pythoncom", "win32api", "win32gui", "win32process", "pywintypes", "win32con",
           "truststore", "av", "edge_tts", "huggingface_hub", "tokenizers"]
 packages = ["faster_whisper", "ctranslate2", "onnxruntime", "edge_tts"]
@@ -24,7 +25,7 @@ for package in packages:
     hidden += modules
 # В переносимом выпуске остаются METADATA и лицензии фактических зависимостей.
 distributions = ["faster-whisper", "edge-tts", "httpx", "PySide6", "Pillow", "truststore",
-                 "PyInstaller"]
+                 "PyInstaller", "uv"]
 if sys.platform == "win32":
     distributions.append("pywin32")
     python_license = Path(sys.base_prefix) / "LICENSE.txt"

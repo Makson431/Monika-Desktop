@@ -4,11 +4,38 @@ import re
 import subprocess
 import webbrowser
 import tempfile
-import shutil
+import threading
 from pathlib import Path
 
 from brain import Reply
 from emotions import Emotion
+from file_editor import create_python_file
+from filesystem import file_path, parse_file_command, run_file_command
+from ide import open_pycharm
+from project_packages import prepare_project
+
+CODE_REQUEST = re.compile(
+    r"^(?:/код|(?:напиши|создай|сгенерируй)\s+(?:мне\s+)?(?:код|(?:python[- ]|питон[- ])?скрипт))"
+    r"(?=$|[\s:,.!])\s*[:,]?\s*(.*)$", re.I | re.S
+)
+PACKAGES_REQUEST = re.compile(
+    r"^(?:/(?:пакеты|зависимости|packages)|(?:установи|скачай)\s+(?:нужные\s+)?"
+    r"(?:пакеты|зависимости)(?:\s+для)?(?:\s+проекта)?)(?:\s+(.+))?$", re.I | re.S
+)
+
+
+def command_line(text):
+    return re.sub(r"^(?:моника|monika)\b[\s,!:—-]*", "", text.strip(), flags=re.I)
+
+
+def is_file_request(text):
+    line = command_line(text)
+    if CODE_REQUEST.fullmatch(line) or PACKAGES_REQUEST.fullmatch(line):
+        return True
+    try:
+        return parse_file_command(line) is not None
+    except ValueError:
+        return True
 
 ALIASES = {
     "/время": "time",
@@ -28,9 +55,43 @@ ALIASES = {
 }
 
 
-def run_command(user_text, cfg, memory):
+def run_command(user_text, cfg, memory, cancel=None, generating=None, progress=None):
     # Единственная точка входа — точный пользовательский ввод. Ответ модели сюда не поступает.
-    line = user_text.strip()
+    line = command_line(user_text)
+    token = cancel if cancel is not None else threading.Event()
+    if token.is_set():
+        raise InterruptedError
+    packages = PACKAGES_REQUEST.fullmatch(line)
+    if packages:
+        if not packages[1]:
+            return Reply('Укажи папку проекта или Python-файл: Установи зависимости для проекта "D:\\Проект"')
+        environment = prepare_project(file_path(packages[1]), token, progress=progress)
+        return Reply(environment.describe(), Emotion.HAPPY)
+    code = CODE_REQUEST.fullmatch(line)
+    if code:
+        task = code[1].strip()
+        if not task:
+            return Reply("Что должна делать программа? Например: «Напиши код для калькулятора».")
+        created = create_python_file(task, token, generating)
+        details = []
+        try:
+            environment = prepare_project(created.path, token, packages=created.packages, progress=progress)
+            details.append(environment.describe())
+        except InterruptedError:
+            raise
+        except (OSError, ValueError) as exc:
+            details.append("Код сохранён. Установка зависимостей не завершена: " + str(exc))
+        try:
+            if token.is_set():
+                raise InterruptedError
+            open_pycharm(created.path)
+        except OSError as exc:
+            details.append("Не удалось открыть PyCharm: " + str(exc))
+            return Reply(f"Создала файл с кодом:\n{created.path}\n\n" + "\n\n".join(details))
+        return Reply(f"Написала код и открыла файл в PyCharm:\n{created.path}\n\n" + "\n\n".join(details), Emotion.HAPPY)
+    file_command = parse_file_command(line)
+    if file_command is not None:
+        return run_file_command(file_command, token, generating, progress)
     note = re.fullmatch(
         r"(?:/заметка|создай заметку|запиши заметку)(?:\s*:\s*|\s+)(.+)",
         line,
@@ -82,15 +143,3 @@ def run_command(user_text, cfg, memory):
     system = Path(os.environ["SystemRoot"]) / "System32"
     subprocess.Popen([str(system / program)], shell=False)
     return Reply("Открыла калькулятор." if command == "calc" else "Открыла Блокнот.")
-
-
-def open_pycharm(path=None):
-    launcher = shutil.which("pycharm64.exe")
-    if not launcher:
-        roots = [Path(os.environ["ProgramFiles"]) / "JetBrains",
-                 Path(os.environ["LOCALAPPDATA"]) / "Programs"]
-        launcher = next((p for root in roots for p in
-                         sorted(root.glob("*[Cc]harm*/bin/pycharm64.exe"), reverse=True)), None)
-    if not launcher:
-        raise OSError("Не найден PyCharm. Добавь его папку bin в PATH.")
-    subprocess.Popen([str(launcher)] + ([str(path)] if path else []))

@@ -8,7 +8,7 @@ from PySide6.QtCore import QBuffer, QIODevice, QObject, Qt, QTimer
 from PySide6.QtGui import QCursor
 from PySide6.QtWidgets import QApplication, QDialog, QMenu, QSystemTrayIcon
 
-from actions import run_command
+from actions import is_file_request, run_command
 from animation import Animator, Artwork
 from brain import ConnectionLost, ask
 from character import Character
@@ -29,6 +29,7 @@ from jobs import Workers
 from listener import Recorder, Transcriber, WAKE
 from memory import Memory
 from movement import State
+from project_packages import stop_installers
 from settings import DATA, ROOT, Settings
 from voice import Player, synthesize
 
@@ -174,7 +175,7 @@ class Assistant(QObject):
         job, token = self.generation, self.cancel
 
         picture = None
-        if self.panel.watching and not text.startswith("/"):
+        if self.panel.watching and not text.startswith("/") and not is_file_request(text):
             try:
                 picture = self.screen_image()
             except OSError as exc:
@@ -186,7 +187,11 @@ class Assistant(QObject):
         self.next_screen = time.monotonic() + 60
 
         def generate():
-            local = run_command(text, cfg, memory)
+            local = run_command(
+                text, cfg, memory, cancel=token,
+                generating=lambda: self.workers.event.emit(job, "generating", None),
+                progress=lambda message: self.workers.event.emit(job, "progress", message),
+            )
             if local is not None:
                 return local
             return ask(
@@ -204,6 +209,9 @@ class Assistant(QObject):
             return
         if kind == "generating":
             self.status(GENERATE)
+        elif kind == "progress":
+            self.status(GENERATE)
+            self.panel.notice_text(str(result))
         elif kind == "brain":
             self.reply = result
             if not self.screen_job:
@@ -478,6 +486,8 @@ class Assistant(QObject):
         menu.action_refs = []
         menu.addAction("Микрофон и голосовой вызов…", lambda: self.preferences(1))
         menu.addAction("Написать сообщение", lambda: self.open_chat(True))
+        menu.addAction("Написать код в PyCharm…", self.start_code)
+        menu.addAction("Команды для файлов", lambda: self.send("/файлы"))
         menu.addAction("История разговоров", self.journal)
         menu.addSeparator()
         menu.addAction("Настройки", lambda: self.preferences(0))
@@ -524,6 +534,10 @@ class Assistant(QObject):
             menu.actions()
         )  # Сохраняем обёртки QAction на время жизни меню.
 
+    def start_code(self):
+        self.open_chat(True)
+        self.panel.entry.setText("Напиши код для ")
+
     def hide_pet(self):
         self.interrupt()
         if not QSystemTrayIcon.isSystemTrayAvailable():
@@ -549,6 +563,7 @@ class Assistant(QObject):
         self.workers.closed.set()
         self.cancel.set()
         self.recorder.stop(discard=True)
+        stop_installers()
         self.player.stop()
         self.tray.hide()
 
