@@ -6,9 +6,10 @@ from dataclasses import replace
 
 from PySide6.QtCore import QBuffer, QIODevice, QObject, Qt, QTimer
 from PySide6.QtGui import QCursor
-from PySide6.QtWidgets import QApplication, QDialog, QMenu, QSystemTrayIcon
+from PySide6.QtWidgets import QApplication, QDialog, QFileDialog, QInputDialog, QMenu, QSystemTrayIcon
 
-from actions import is_file_request, run_command
+from file_editor import Document, generate_file, review, validate_python
+from ide import open_pycharm
 from animation import Animator, Artwork
 from brain import ConnectionLost, ask
 from character import Character
@@ -55,7 +56,7 @@ class Assistant(QObject):
         self.busy = False
         self.concealed = False
         self.menu_open = False
-        self.wake_deadline = 0
+        self.wake_since = self.wake_deadline = 0
         self.decoding = False
         self.pending_voice = deque(maxlen=2)
         self.mic_fault = False
@@ -75,7 +76,7 @@ class Assistant(QObject):
         self.player.started.connect(self._speaking)
         self.player.finished.connect(self._spoken)
         self.player.failed.connect(lambda msg: self.audio_failed(msg))
-        self.recorder.utterance.connect(self.heard)
+        self.recorder.speechEvent.connect(self.stream_event, Qt.ConnectionType.QueuedConnection)
         self.recorder.failed.connect(
             self.microphone_error, Qt.ConnectionType.QueuedConnection
         )
@@ -143,7 +144,7 @@ class Assistant(QObject):
         self.cancel = threading.Event()
         self.generation += 1
         self.busy = False
-        self.wake_deadline = 0
+        self.wake_since = self.wake_deadline = 0
         self.decoding = self.screen_job = False
         self.pending_voice.clear()
         self.recorder.stop(discard=True)
@@ -175,6 +176,8 @@ class Assistant(QObject):
         job, token = self.generation, self.cancel
 
         picture = None
+        if self.panel.watching:
+            from actions import is_file_request
         if self.panel.watching and not text.startswith("/") and not is_file_request(text):
             try:
                 picture = self.screen_image()
@@ -187,6 +190,7 @@ class Assistant(QObject):
         self.next_screen = time.monotonic() + 60
 
         def generate():
+            from actions import run_command
             local = run_command(
                 text, cfg, memory, cancel=token,
                 generating=lambda: self.workers.event.emit(job, "generating", None),
@@ -230,6 +234,19 @@ class Assistant(QObject):
                 )
             else:
                 self._spoken()
+        elif kind == "editor":
+            doc, content = result
+            try:
+                if review(self.panel, doc, content) and job == self.generation:
+                    doc.save(content)
+                    self.panel.show_answer(f"Сохранила изменения в {doc.path}")
+                    open_pycharm(doc.path)
+            except (ValueError, OSError) as exc:
+                self.panel.notice_text(str(exc))
+            finally:
+                if job == self.generation:
+                    self.busy = False
+                    self.status(ONLINE)
         elif kind == "voice":
             self.player.play(result, self.cfg.volume)
         elif kind == "screen":
@@ -245,12 +262,15 @@ class Assistant(QObject):
             if match:
                 query = transcript[match.end():].strip()
                 if not query:
+                    self.wake_since = ended
                     self.wake_deadline = time.monotonic() + 8
                     self.status(LISTEN)
-            elif self.wake_deadline and ended - duration <= self.wake_deadline:
+            elif self.wake_deadline and ended >= self.wake_since and ended - duration <= self.wake_deadline:
                 query = transcript
             else:
                 query = ""
+            if not query and not self.wake_deadline and self.state == LISTEN:
+                self.status(ONLINE)
             if query:
                 self.send(query, voice=True)
             elif self.pending_voice:
@@ -301,6 +321,23 @@ class Assistant(QObject):
         self.panel.notice_text("Микрофон: " + message[:240])
         self.update_tray()
 
+    def stream_event(self, stream, event, samples, ended):
+        if (self.closing or stream is not self.recorder.stream or self.busy
+            or self.concealed or self.menu_open or self.app.activeModalWidget()):
+            return
+        if event == "partial":
+            if not self.panel.isVisible():
+                self.open_chat()
+            self.status(LISTEN)
+        elif event == "name":
+            if not self.panel.isVisible():
+                self.open_chat()
+            self.wake_since = ended
+            self.wake_deadline = time.monotonic() + 8
+            self.status(LISTEN)
+        else:
+            self.heard(samples, ended)
+
     def heard(self, samples, ended):
         if self.busy or self.concealed or not self.cfg.wake_enabled or self.mic_fault:
             return
@@ -324,7 +361,7 @@ class Assistant(QObject):
             except (OSError, RuntimeError) as exc:
                 self.microphone_error(str(exc))
         if self.wake_deadline and now > self.wake_deadline and not self.decoding and not (
-            self.recorder.source and self.recorder.gate.frames
+            self.recorder.source and self.recorder.stream.speaking
         ):
             self.wake_deadline = 0
             self.status(ONLINE)
@@ -434,7 +471,8 @@ class Assistant(QObject):
             self.pet.anim = Animator(art)
             self.art = art
             self.report_assets()
-        self.player.output.setVolume(cfg.volume / 100)
+        if self.player.output is not None:
+            self.player.output.setVolume(cfg.volume / 100)
         self.pet.refresh_world()
         if not cfg.motion:
             self.pet.body.target = self.pet.body.vx = 0
@@ -486,6 +524,7 @@ class Assistant(QObject):
         menu.action_refs = []
         menu.addAction("Микрофон и голосовой вызов…", lambda: self.preferences(1))
         menu.addAction("Написать сообщение", lambda: self.open_chat(True))
+        menu.addAction("Редактировать файл в PyCharm…", self.edit_in_ide)
         menu.addAction("Написать код в PyCharm…", self.start_code)
         menu.addAction("Команды для файлов", lambda: self.send("/файлы"))
         menu.addAction("История разговоров", self.journal)
@@ -533,6 +572,34 @@ class Assistant(QObject):
         menu.action_refs = (
             menu.actions()
         )  # Сохраняем обёртки QAction на время жизни меню.
+
+    def edit_in_ide(self):
+        self.interrupt()
+        self.open_chat()
+        name, _ = QFileDialog.getOpenFileName(self.panel, "Выбери файл проекта")
+        if not name:
+            return
+        task, ok = QInputDialog.getMultiLineText(self.panel, "Редактировать файл", "Что изменить?")
+        if not ok or not task.strip():
+            return
+        try:
+            doc = Document.load(name)
+            if doc.before is None:
+                raise FileNotFoundError(name)
+        except (ValueError, OSError) as exc:
+            self.panel.notice_text(str(exc))
+            return
+        self.busy = True
+        self.status(GENERATE)
+        token = self.cancel
+
+        def edit():
+            content = generate_file(doc, task, token)
+            if doc.path.suffix.casefold() == ".py":
+                validate_python(content, doc.path.name)
+            return doc, content
+
+        self.workers.submit("editor", self.generation, token, edit)
 
     def start_code(self):
         self.open_chat(True)

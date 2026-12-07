@@ -183,6 +183,15 @@ class Title(QWidget):
 class MessageEdit(QTextEdit):
     returnPressed = Signal()
 
+    def canInsertFromMimeData(self, source):
+        return source.hasUrls() or super().canInsertFromMimeData(source)
+
+    def insertFromMimeData(self, source):
+        if source.hasUrls() and all(url.scheme() in {"https", "http"} for url in source.urls()):
+            self.insertPlainText(" ".join(url.toString() for url in source.urls()) + " ")
+        else:
+            super().insertFromMimeData(source)
+
     def text(self):
         return self.toPlainText()
 

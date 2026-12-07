@@ -1,7 +1,11 @@
+import json
+import queue
 import re
 import threading
 import time
 from collections import deque
+from functools import lru_cache
+from settings import ROOT
 
 import numpy as np
 from PySide6.QtCore import QObject, Signal
@@ -30,7 +34,8 @@ WAKE = re.compile(r"^\W*(?:моника|monika)\b[\W_]*", re.IGNORECASE)
 class SpeechGate:
     """Split mono 16 kHz audio at pauses, retaining the start of quiet words."""
 
-    def __init__(self):
+    def __init__(self, pause_frames=42):
+        self.pause_frames = pause_frames
         self.lead = deque(maxlen=15)
         self.frames = []
         self.tail = np.empty(0, dtype=np.float32)
@@ -53,15 +58,93 @@ class SpeechGate:
                 self.lead.clear()
             self.frames.append(frame.copy())
             self.quiet = 0 if voiced else self.quiet + 1
-            if self.quiet >= 42 or len(self.frames) >= 2250:
+            if self.quiet >= self.pause_frames or len(self.frames) >= 2250:
                 clip = np.concatenate(self.frames)
                 self.frames.clear()
                 self.quiet = 0
                 yield clip
 
 
+@lru_cache(maxsize=1)
+def wake_model():
+    from vosk import Model, SetLogLevel
+
+    SetLogLevel(-1)
+    return Model(str(ROOT / "models" / "vosk-model-small-ru-0.22"))
+
+
+class VoiceStream:
+    """Process one microphone session in order, outside the Qt event loop."""
+
+    def __init__(self, notify):
+        self.notify = notify
+        self.blocks = queue.Queue(maxsize=256)
+        self.closed = threading.Event()
+        self.speaking = False
+        threading.Thread(target=self.run, daemon=True, name="wake-word").start()
+
+    def push(self, samples):
+        try:
+            self.blocks.put_nowait((samples, time.monotonic()))
+        except queue.Full:
+            pass
+
+    def run(self):
+        try:
+            from vosk import KaldiRecognizer
+            recognizer = KaldiRecognizer(wake_model(), 16000)
+        except Exception:
+            recognizer = None
+        gate = SpeechGate()
+        early_checked = False
+        announced = False
+        while not self.closed.is_set():
+            try:
+                samples, ended = self.blocks.get(timeout=0.2)
+            except queue.Empty:
+                continue
+            # Keep the recognizer and pause detector on the same time line.
+            for start in range(0, len(samples), 320):
+                if self.closed.is_set():
+                    return
+                block = samples[start:start + 320]
+                clips = list(gate.feed(block))
+                self.speaking = bool(gate.frames)
+                if recognizer and (self.speaking or clips):
+                    pcm = (np.clip(block, -1, 1) * 32767).astype("<i2").tobytes()
+                    recognizer.AcceptWaveform(pcm)
+                    if not announced and not early_checked:
+                        partial = json.loads(recognizer.PartialResult()).get("partial", "")
+                        if WAKE.match(partial):
+                            announced = True
+                            self.notify(self, "partial", None, ended)
+                # End an isolated name early. Keep the longer pause for dictation,
+                # so a hesitation inside the request does not cut off its ending.
+                if recognizer and not early_checked and gate.quiet == 14:
+                    early_checked = True
+                    probe = json.loads(recognizer.FinalResult()).get("text", "")
+                    recognizer.Reset()
+                    if WAKE.fullmatch(probe):
+                        gate.frames.clear()
+                        gate.quiet = 0
+                        self.speaking = False
+                        self.notify(self, "name", None, ended)
+                        announced = early_checked = False
+                        continue
+                    # The recognizer has consumed this prefix. The complete PCM
+                    # is still in gate.frames and will go to Whisper.
+                for clip in clips:
+                    final = ""
+                    if recognizer:
+                        final = json.loads(recognizer.FinalResult()).get("text", "")
+                        recognizer.Reset()
+                    self.notify(self, "name" if not early_checked and WAKE.fullmatch(final)
+                                else "clip", clip, ended)
+                    announced = early_checked = False
+
+
 class Recorder(QObject):
-    utterance = Signal(object, float)
+    speechEvent = Signal(object, str, object, float)
     limit = Signal()
     failed = Signal(str)
     MAX_SECONDS = 45
@@ -88,7 +171,7 @@ class Recorder(QObject):
         fmt.setChannelCount(1)
         fmt.setSampleFormat(QAudioFormat.SampleFormat.Int16)
         self.fmt = fmt if dev.isFormatSupported(fmt) else dev.preferredFormat()
-        self.gate = SpeechGate() if streaming else None
+        self.stream = VoiceStream(self.speechEvent.emit) if streaming else None
         self.raw.clear()
         self.full = False
         self.source = QAudioSource(dev, self.fmt, self)
@@ -113,14 +196,13 @@ class Recorder(QObject):
             return
         capacity = self.fmt.bytesForDuration(self.MAX_SECONDS * 1000000)
         data = bytes(self.io.readAll())
-        if self.gate is not None:
+        if self.stream is not None:
             self.raw.extend(data)
             size = self.fmt.bytesPerFrame()
             end = len(self.raw) // size * size
             samples = self.samples(self.raw[:end])
             del self.raw[:end]
-            for clip in self.gate.feed(samples):
-                self.utterance.emit(clip, time.monotonic())
+            self.stream.push(samples)
             return
         self.raw.extend(data[: max(0, capacity - len(self.raw))])
         if len(self.raw) >= capacity and not self.full:
@@ -135,6 +217,9 @@ class Recorder(QObject):
             self.io.readyRead.disconnect(self._read)
             if not discard:
                 self._read()
+        if self.stream is not None:
+            self.stream.closed.set()
+            self.stream = None
         src.stop()
         self.io = None
         src.deleteLater()

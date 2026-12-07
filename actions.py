@@ -7,6 +7,7 @@ import tempfile
 import threading
 from pathlib import Path
 
+from app_search import application
 from brain import Reply
 from emotions import Emotion
 from file_editor import create_python_file
@@ -14,6 +15,9 @@ from filesystem import file_path, parse_file_command, run_file_command
 from ide import open_pycharm
 from project_packages import prepare_project
 
+APP_REQUEST = re.compile(
+    r"(найди приложение|открой(?: приложение)?|запусти(?: приложение)?|/приложение)\s+(.+)", re.I
+)
 CODE_REQUEST = re.compile(
     r"^(?:/код|(?:напиши|создай|сгенерируй)\s+(?:мне\s+)?(?:код|(?:python[- ]|питон[- ])?скрипт))"
     r"(?=$|[\s:,.!])\s*[:,]?\s*(.*)$", re.I | re.S
@@ -30,7 +34,7 @@ def command_line(text):
 
 def is_file_request(text):
     line = command_line(text)
-    if CODE_REQUEST.fullmatch(line) or PACKAGES_REQUEST.fullmatch(line):
+    if CODE_REQUEST.fullmatch(line) or PACKAGES_REQUEST.fullmatch(line) or APP_REQUEST.fullmatch(line):
         return True
     try:
         return parse_file_command(line) is not None
@@ -113,9 +117,13 @@ def run_command(user_text, cfg, memory, cancel=None, generating=None, progress=N
         subprocess.Popen([str(Path(os.environ["SystemRoot"]) / "explorer.exe")])
         return Reply("Открыла Проводник.")
     if line.casefold() in {"/pycharm", "открой pycharm", "открой пайчарм"}:
-        open_pycharm()
-        return Reply("Запустила PyCharm.")
+        return application("pycharm", cancel=token, progress=progress)
     command = ALIASES.get(line.casefold().rstrip(" .!?"))
+    if not command:
+        app = APP_REQUEST.fullmatch(line)
+        if app:
+            return application(app[2], search_only=app[1].casefold() == "найди приложение",
+                               cancel=token, progress=progress)
     if not command:
         return None
     now = dt.datetime.now()

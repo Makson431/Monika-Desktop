@@ -132,6 +132,7 @@ class Artwork:
         self.gif = []
         self.gif_timing = []
         base = ROOT / "assets"
+        available = {p.name.lower() for p in self.folder.glob("*.png")}
         own_speech = any(
             (self.folder / name).is_file()
             for name in (
@@ -164,7 +165,7 @@ class Artwork:
             keys = []
             for name in (key, *(f"{key}_{i}" for i in range(1, 33))):
                 path = self.folder / (name + ".png")
-                if path.is_file() and self.load_image(name, path):
+                if path.name.lower() in available and self.load_image(name, path):
                     keys.append(name)
             if state == State.THINK and not keys and "thinking" in self.images:
                 keys = ["thinking"]
@@ -174,7 +175,7 @@ class Artwork:
             for suffix in ("blink", "talk_1", "talk_2", "talk_3", "talk_4"):
                 name = f"{e.value}_{suffix}"
                 path = self.folder / (name + ".png")
-                if path.is_file():
+                if path.name.lower() in available:
                     self.load_image(name, path)
         gifpath = self.folder / "talk.gif"
         if not gifpath.is_file() and not own_speech:

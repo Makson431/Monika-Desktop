@@ -15,6 +15,7 @@ dependencies = [
   "pywin32>=308; sys_platform == 'win32'",
   "pygame>=2.6.1",
   "uv>=0.9,<1",
+  "vosk==0.3.45",
 ]
 
 [project.optional-dependencies]

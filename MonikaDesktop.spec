@@ -6,15 +6,17 @@ from PyInstaller.utils.hooks import collect_all, copy_metadata
 from uv import find_uv_bin
 
 project = Path(SPECPATH)
-datas = [(str(project / "assets"), "assets"),
+datas = [(str(project / "reference_worker.py"), "."),
+         (str(project / "models"), "models"),
+         (str(project / "assets"), "assets"),
          (str(project / "licenses"), "licenses"),
          (str(project / "styles.qss"), "."),
          (str(project / "screen_text.ps1"), "."),
          (str(project / "README.md"), ".")]
 binaries = [(str(find_uv_bin()), "tools")]
-hidden = ["win32com.client", "pythoncom", "win32api", "win32gui", "win32process", "pywintypes", "win32con",
+hidden = ["win32com.client", "pythoncom", "win32api", "win32gui", "win32process", "pywintypes", "win32timezone", "win32con",
           "truststore", "av", "edge_tts", "huggingface_hub", "tokenizers"]
-packages = ["faster_whisper", "ctranslate2", "onnxruntime", "edge_tts"]
+packages = ["vosk", "faster_whisper", "ctranslate2", "onnxruntime", "edge_tts"]
 if find_spec("piper"):
     packages.append("piper")
     datas += copy_metadata("piper-tts")

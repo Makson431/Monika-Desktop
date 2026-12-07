@@ -68,7 +68,7 @@ class Document:
             raise OSError(target.errorString())
 
 
-async def _file_request(system, payload, properties):
+async def _file_request(system, payload, properties, *, temperature=0.1, max_tokens=8192):
     try:
         async with httpx.AsyncClient(
             base_url=OLLAMA, timeout=httpx.Timeout(180, connect=4), trust_env=False
@@ -79,7 +79,7 @@ async def _file_request(system, payload, properties):
                            "required": list(properties), "properties": properties},
                 "messages": [{"role": "system", "content": system},
                              {"role": "user", "content": json.dumps(payload, ensure_ascii=False)}],
-                "options": {"num_ctx": 16384, "num_predict": 8192, "temperature": 0.1},
+                "options": {"num_ctx": 16384, "num_predict": max_tokens, "temperature": temperature},
             })
             if res.status_code == 404:
                 raise InvalidReply(f"Установи модель командой ollama pull {MODEL}.")

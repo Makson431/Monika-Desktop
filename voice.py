@@ -1,6 +1,7 @@
 import asyncio
 import io
 import threading
+import time
 import wave
 from urllib.request import getproxies
 from dataclasses import dataclass
@@ -55,6 +56,9 @@ def decode_mp3(raw):
     return pack_speech(np.concatenate(parts), 24000)
 
 
+_edge_retry_at = 0.0
+
+
 async def edge_audio(text, rate, cancel):
     import edge_tts
 
@@ -73,15 +77,7 @@ async def edge_audio(text, rate, cancel):
                 raw.extend(item["data"])
         return bytes(raw)
 
-    for attempt in range(2):
-        try:
-            return await cancellable(collect(), cancel)
-        except edge_tts.exceptions.NoAudioReceived:
-            if attempt:
-                raise OSError(
-                    "Edge TTS не вернул звук. Проверь подключение или выбери локальный голос."
-                )
-            await cancellable(asyncio.sleep(0.4), cancel)
+    return await cancellable(asyncio.wait_for(collect(), timeout=max(6, min(30, len(text) / 50))), cancel)
 
 
 def windows_audio(text, rate, cancel):
@@ -139,6 +135,15 @@ def synthesize(text, rate, model_path, cancel: threading.Event):
         if not chunks:
             raise ValueError("Локальный голос вернул пустой звук.")
         return pack_speech(np.concatenate(chunks), voice.config.sample_rate)
+    from reference_voice import installation, generate
+    files = installation()
+    if files:
+        raw = generate(text, rate, files, cancel)
+        with wave.open(io.BytesIO(raw)) as wav:
+            return pack_speech(np.frombuffer(wav.readframes(wav.getnframes()), dtype="<i2"), wav.getframerate())
+    global _edge_retry_at
+    if time.monotonic() < _edge_retry_at:
+        return windows_audio(text, rate, cancel)
     try:
         raw = asyncio.run(edge_audio(text, rate, cancel))
         if cancel.is_set():
@@ -149,6 +154,7 @@ def synthesize(text, rate, model_path, cancel: threading.Event):
     except Exception:
         if cancel.is_set():
             raise InterruptedError
+        _edge_retry_at = time.monotonic() + 300
         return windows_audio(text, rate, cancel)
 
 
@@ -159,6 +165,9 @@ class Player(QObject):
 
     def __init__(self, parent=None):
         super().__init__(parent)
+        self.output = self.player = self.buffer = self.speech = None
+
+    def _init_device(self):
         self.output = QAudioOutput(self)
         self.player = QMediaPlayer(self)
         self.player.setAudioOutput(self.output)
@@ -172,6 +181,8 @@ class Player(QObject):
         if QMediaDevices.defaultAudioOutput().isNull():
             self.failed.emit("Устройство вывода звука не найдено.")
             return
+        if self.player is None:
+            self._init_device()
         self.speech = speech
         self.output.setVolume(volume / 100)
         self.buffer = QBuffer(self)
@@ -193,6 +204,8 @@ class Player(QObject):
 
     def stop(self):
         self.speech = None
+        if self.player is None:
+            return
         self.player.stop()
         self.player.setSource(QUrl())
         if self.buffer:
