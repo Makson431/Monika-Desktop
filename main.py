@@ -4,7 +4,7 @@ import threading
 import time
 from dataclasses import replace
 
-from PySide6.QtCore import QBuffer, QIODevice, QObject, Qt, QTimer
+from PySide6.QtCore import QMicrophonePermission, QBuffer, QIODevice, QObject, Qt, QTimer
 from PySide6.QtGui import QCursor
 from PySide6.QtWidgets import QApplication, QDialog, QFileDialog, QInputDialog, QMenu, QSystemTrayIcon
 
@@ -60,6 +60,7 @@ class Assistant(QObject):
         self.decoding = False
         self.pending_voice = deque(maxlen=2)
         self.mic_fault = False
+        self.mic_permission_pending = False
         self.screen_job = False
         self.next_screen = 0
         self.anchor = None
@@ -355,6 +356,17 @@ class Assistant(QObject):
             return
         if not self.cfg.wake_enabled or self.mic_fault:
             return
+        if sys.platform == "darwin" and not self.recorder.source:
+            permission = QMicrophonePermission()
+            status = self.app.checkPermission(permission)
+            if status == Qt.PermissionStatus.Undetermined:
+                if not self.mic_permission_pending:
+                    self.mic_permission_pending = True
+                    self.app.requestPermission(permission, self, self.microphone_permission_result)
+                return
+            if status == Qt.PermissionStatus.Denied:
+                self.microphone_error("Разреши доступ к микрофону в настройках конфиденциальности macOS.")
+                return
         if not self.recorder.source:
             try:
                 self.recorder.start(True, self.cfg.microphone_id, streaming=True)
@@ -365,6 +377,9 @@ class Assistant(QObject):
         ):
             self.wake_deadline = 0
             self.status(ONLINE)
+
+    def microphone_permission_result(self, *_):
+        self.mic_permission_pending = False
 
     def update_tray(self):
         mic = "ошибка микрофона" if self.mic_fault else (
@@ -384,8 +399,14 @@ class Assistant(QObject):
 
     def screen_image(self):
         screen = self.app.screenAt(QCursor.pos()) or self.app.primaryScreen()
+        if sys.platform == "darwin":
+            import Quartz
+            if not Quartz.CGPreflightScreenCaptureAccess() and not Quartz.CGRequestScreenCaptureAccess():
+                raise OSError("Разреши запись экрана в настройках конфиденциальности macOS и перезапусти Монику.")
         shot = screen.grabWindow(0)
         if shot.isNull():
+            if sys.platform.startswith("linux"):
+                raise OSError("Рабочий стол не предоставил снимок. Для просмотра всего экрана используй сеанс Xorg.")
             raise OSError("Не удалось получить снимок экрана.")
         if shot.width() > 1600:
             shot = shot.scaledToWidth(1600, Qt.TransformationMode.SmoothTransformation)
@@ -645,6 +666,17 @@ def main():
     app.setWindowIcon(app_icon())
     app.setStyle("Fusion")
     app.setStyleSheet((ROOT / "styles.qss").read_text("utf-8"))
+    if "--check-startup" in sys.argv:
+        import tempfile
+        from pathlib import Path
+        from listener import wake_model
+
+        with tempfile.TemporaryDirectory() as directory:
+            wake_model()
+            app.assistant = Assistant(app, Settings(wake_enabled=False, tts=False),
+                                      Memory(Path(directory) / "smoke.sqlite3"))
+            QTimer.singleShot(400, lambda: app.exit(0))
+            return app.exec()
     app.assistant = Assistant(app)
     return app.exec()
 

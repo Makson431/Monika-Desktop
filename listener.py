@@ -165,7 +165,7 @@ class Recorder(QObject):
             dev = next((item for item in QMediaDevices.audioInputs()
                         if bytes(item.id()).hex() == microphone_id), None)
         if dev is None or dev.isNull():
-            raise OSError("Микрофон не найден. Проверь устройство ввода Windows.")
+            raise OSError("Микрофон не найден. Проверь системное устройство ввода.")
         fmt = QAudioFormat()
         fmt.setSampleRate(16000)
         fmt.setChannelCount(1)
@@ -180,7 +180,7 @@ class Recorder(QObject):
             self.io.readyRead.connect(self._read)
         if not self.io or self.source.error().value != QAudio.Error.NoError.value:
             self.stop(discard=True)
-            raise OSError("Windows не предоставила доступ к микрофону.")
+            raise OSError("Система не предоставила доступ к микрофону.")
         self.source.stateChanged.connect(self._state)
 
     def _state(self, state):

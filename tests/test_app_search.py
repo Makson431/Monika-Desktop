@@ -4,6 +4,11 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import sys
+
+if sys.platform != "win32":
+    raise unittest.SkipTest("Windows shortcuts and installation registry")
+
 from win32com.client import Dispatch
 from actions import run_command
 from app_search import application

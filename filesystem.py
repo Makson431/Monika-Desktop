@@ -5,6 +5,7 @@ import shutil
 from dataclasses import dataclass
 from pathlib import Path
 
+from system_apps import open_default
 from brain import Reply
 from emotions import Emotion
 from file_editor import Document, check_cancelled, disk_roots, generate_file, validate_python
@@ -33,6 +34,10 @@ HELP = """Работаю с файлами на всех доступных ди
 Напиши код для калькулятора — создам новый .py на диске со свободным местом и открою PyCharm."""
 
 HELP += '\nПакеты для нового кода установлю сама. Для существующего проекта:\nУстанови зависимости для проекта "D:\\Проект"'
+
+
+if os.name != "nt":
+    HELP = re.sub(r'[CD]:\\([^\n"]*)', lambda m: "~/" + m[1].replace("\\", "/"), HELP)
 
 
 @dataclass(frozen=True)
@@ -224,7 +229,7 @@ def run_file_command(command, cancel, generating=None, progress=None):
         raise FileNotFoundError(str(path))
     if operation == "open":
         check_cancelled(cancel)
-        os.startfile(str(path))
+        open_default(path)
         return Reply(f"Открыла:\n{path}")
     if operation == "delete":
         check_cancelled(cancel)

@@ -50,7 +50,7 @@ class StorageAndBrain(unittest.TestCase):
         self.assertEqual(self.db.recent()[0][2:], ("Два", "Два"))
 
     def test_allowlist_uses_literal_user_commands(self):
-        with patch("actions.subprocess.Popen") as process:
+        with patch("system_apps.subprocess.Popen") as process:
             self.assertIsNone(run_command("/блокнот & echo test", Settings(), self.db))
             self.assertIsNone(run_command('{"action":"calc"}', Settings(), self.db))
             process.assert_not_called()

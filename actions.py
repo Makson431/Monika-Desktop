@@ -1,13 +1,16 @@
 import datetime as dt
 import os
 import re
-import subprocess
 import webbrowser
 import tempfile
 import threading
 from pathlib import Path
 
-from app_search import application
+from system_apps import open_default, open_editor, open_calculator
+if os.name == "nt":
+    from app_search import application
+else:
+    from unix_apps import application
 from brain import Reply
 from emotions import Emotion
 from file_editor import create_python_file
@@ -111,11 +114,11 @@ def run_command(user_text, cfg, memory, cancel=None, generating=None, progress=N
         with tempfile.NamedTemporaryFile(prefix="Monika-", suffix=".txt", delete=False,
                                          mode="w", encoding="utf-8-sig") as draft:
             draft.write(pad[1])
-        subprocess.Popen([str(Path(os.environ["SystemRoot"]) / "System32/notepad.exe"), draft.name])
+        open_editor(draft.name)
         return Reply("Открыла Блокнот с текстом. Сохрани черновик в нужную папку.")
     if line.casefold() in {"/проводник", "открой проводник"}:
-        subprocess.Popen([str(Path(os.environ["SystemRoot"]) / "explorer.exe")])
-        return Reply("Открыла Проводник.")
+        open_default(Path.home())
+        return Reply("Открыла домашнюю папку.")
     if line.casefold() in {"/pycharm", "открой pycharm", "открой пайчарм"}:
         return application("pycharm", cancel=token, progress=progress)
     command = ALIASES.get(line.casefold().rstrip(" .!?"))
@@ -145,9 +148,10 @@ def run_command(user_text, cfg, memory, cancel=None, generating=None, progress=N
             ".m4a",
         }:
             return Reply("Выбери аудиофайл в настройках на вкладке «Общие».")
-        os.startfile(str(path.resolve()))
+        open_default(path)
         return Reply("Открыла выбранную музыку в проигрывателе.")
-    program = {"calc": "calc.exe", "notepad": "notepad.exe"}[command]
-    system = Path(os.environ["SystemRoot"]) / "System32"
-    subprocess.Popen([str(system / program)], shell=False)
+    if command == "calc":
+        open_calculator()
+    else:
+        open_editor()
     return Reply("Открыла калькулятор." if command == "calc" else "Открыла Блокнот.")

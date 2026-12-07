@@ -51,7 +51,7 @@ class Document:
         return cls(path, raw, encoding, text)
 
     def save(self, content):
-        if self.before == b"" or self.before is None or "\r\n" in self.text:
+        if (not self.before and os.linesep == "\r\n") or "\r\n" in self.text:
             content = content.replace("\r\n", "\n").replace("\n", "\r\n")
         raw = content.encode(self.encoding)
         if self.encoding.startswith("utf-16"):

@@ -17,7 +17,7 @@ _responses = None
 
 
 def installation():
-    python = Path.home() / "MonikaVoice/Scripts/python.exe"
+    python = Path.home() / "MonikaVoice" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
     russian_model = DATA / "voices" / "v5_6_ru.pt"
     if not python.is_file():
         return None
@@ -44,10 +44,16 @@ def _stop():
     if child is None:
         return
     if child.poll() is None:
-        # A Windows venv starts the base interpreter as a child of its launcher.
-        subprocess.run(["taskkill", "/PID", str(child.pid), "/T", "/F"], capture_output=True,
-                       creationflags=subprocess.CREATE_NO_WINDOW, check=False)
-        child.wait(timeout=10)
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/PID", str(child.pid), "/T", "/F"], capture_output=True,
+                           creationflags=subprocess.CREATE_NO_WINDOW, check=False)
+        else:
+            child.terminate()
+        try:
+            child.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            child.kill()
+            child.wait()
     child.stdin.close()
     child.stdout.close()
 
@@ -63,7 +69,7 @@ def _start(files):
         _child = subprocess.Popen([str(python), "-u", str(ROOT/"reference_worker.py"), *map(str, model_args)],
                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, encoding="utf-8",
                                   env={**os.environ, "PYTHONIOENCODING":"utf-8", "PYTHONUTF8":"1"},
-                                  creationflags=subprocess.CREATE_NO_WINDOW)
+                                  creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     _responses = queue.Queue()
     def listen(pipe, replies):
         try:

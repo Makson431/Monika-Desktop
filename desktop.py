@@ -34,9 +34,70 @@ def exposed_segments(left, right, y, covers):
     return segments
 
 
+def unix_window_rects():
+    if sys.platform == "darwin" and QGuiApplication.platformName() == "cocoa":
+        import Quartz as cg
+
+        flags = cg.kCGWindowListOptionOnScreenOnly | cg.kCGWindowListExcludeDesktopElements
+        for window in cg.CGWindowListCopyWindowInfo(flags, cg.kCGNullWindowID) or ():
+            if window.get(cg.kCGWindowLayer) != 0 or window.get(cg.kCGWindowOwnerPID) == os.getpid():
+                continue
+            rect = window[cg.kCGWindowBounds]
+            yield window[cg.kCGWindowNumber], rect["X"], rect["Y"], rect["Width"], rect["Height"]
+    elif QGuiApplication.platformName() == "xcb":
+        from Xlib import X, display, error
+        try:
+            conn = display.Display()
+        except (OSError, error.DisplayError):
+            return
+        try:
+            root = conn.screen().root
+            def values(window, name):
+                prop = window.get_full_property(conn.intern_atom(name), X.AnyPropertyType)
+                return prop.value if prop else ()
+
+            excluded = {conn.intern_atom("_NET_WM_WINDOW_TYPE_" + t) for t in ("DOCK", "DESKTOP", "TOOLTIP", "MENU")}
+            for xid in reversed(values(root, "_NET_CLIENT_LIST_STACKING")):
+                try:
+                    window = conn.create_resource_object("window", int(xid))
+                    if (os.getpid() in values(window, "_NET_WM_PID") or
+                            excluded.intersection(values(window, "_NET_WM_WINDOW_TYPE")) or
+                            window.get_attributes().map_state != X.IsViewable):
+                        continue
+                    geometry = window.get_geometry()
+                    pos = root.translate_coords(window, 0, 0)
+                    left, right, top, bottom = tuple(values(window, "_NET_FRAME_EXTENTS")) or (0, 0, 0, 0)
+                    yield int(xid), pos.x - left, pos.y - top, geometry.width + left + right, geometry.height + top + bottom
+                except error.XError:
+                    continue
+        except (OSError, error.ConnectionClosedError):
+            return
+        finally:
+            try:
+                conn.close()
+            except (OSError, error.ConnectionClosedError):
+                pass
+
+
+def unix_ledges(screen):
+    geometry = screen.geometry()
+    scale = screen.devicePixelRatio() if QGuiApplication.platformName() == "xcb" else 1
+    covers, found = [], []
+    for key, x, y, width, height in unix_window_rects():
+        left = geometry.x() + (x - geometry.x()) / scale
+        top = geometry.y() + (y - geometry.y()) / scale
+        right, bottom = left + width / scale, top + height / scale
+        if geometry.y() <= top < geometry.y() + geometry.height() and height > 40:
+            for a, z in exposed_segments(max(left, geometry.x()), min(right, geometry.x() + geometry.width()), top, covers):
+                if z - a > 45:
+                    found.append(Ledge(key, a, z, top, left))
+        covers.append((left, top, right, bottom))
+    return found
+
+
 def window_ledges(screen):
     if sys.platform != "win32":
-        return []
+        return unix_ledges(screen)
     import pywintypes
     import win32con
     import win32gui

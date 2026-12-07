@@ -1,4 +1,10 @@
 import asyncio
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
 import io
 import threading
 import time
@@ -107,6 +113,40 @@ def windows_audio(text, rate, cancel):
         pythoncom.CoUninitialize()
 
 
+def system_audio(text, rate, cancel):
+    if os.name == "nt":
+        return windows_audio(text, rate, cancel)
+    with tempfile.TemporaryDirectory(prefix="monika-speech-") as folder:
+        source = Path(folder) / "reply.txt"
+        source.write_text(text, encoding="utf-8")
+        speed = str(round(165 * (1 + rate / 100)))
+        if sys.platform == "darwin":
+            voices = subprocess.run(["/usr/bin/say", "-v", "?"], capture_output=True,
+                                    encoding="utf-8", errors="replace", timeout=8, check=True)
+            match = re.search(r"^(.+?)\s+ru[_-]RU\s", voices.stdout, re.MULTILINE)
+            if not match:
+                raise OSError("Добавь русский голос в настройках речи macOS.")
+            output = Path(folder) / "reply.aiff"
+            args = ["/usr/bin/say", "-v", match[1].strip(), "-r", speed, "-o", str(output), "-f", str(source)]
+        else:
+            engine = shutil.which("espeak-ng") or shutil.which("espeak")
+            if not engine:
+                raise OSError("Для автономной озвучки установи espeak-ng или выбери голос Piper.")
+            output = Path(folder) / "reply.wav"
+            args = [engine, "-v", "ru", "-s", speed, "-w", str(output), "-f", str(source)]
+        with subprocess.Popen(args) as process:
+            try:
+                while process.poll() is None:
+                    if cancel.wait(0.08):
+                        raise InterruptedError
+                if process.returncode:
+                    raise OSError("Системный синтезатор не смог озвучить ответ.")
+            finally:
+                if process.poll() is None:
+                    process.kill()
+        return decode_mp3(output.read_bytes())
+
+
 def synthesize(text, rate, model_path, cancel: threading.Event):
     if cancel.is_set():
         raise InterruptedError
@@ -143,7 +183,7 @@ def synthesize(text, rate, model_path, cancel: threading.Event):
             return pack_speech(np.frombuffer(wav.readframes(wav.getnframes()), dtype="<i2"), wav.getframerate())
     global _edge_retry_at
     if time.monotonic() < _edge_retry_at:
-        return windows_audio(text, rate, cancel)
+        return system_audio(text, rate, cancel)
     try:
         raw = asyncio.run(edge_audio(text, rate, cancel))
         if cancel.is_set():
@@ -155,7 +195,7 @@ def synthesize(text, rate, model_path, cancel: threading.Event):
         if cancel.is_set():
             raise InterruptedError
         _edge_retry_at = time.monotonic() + 300
-        return windows_audio(text, rate, cancel)
+        return system_audio(text, rate, cancel)
 
 
 class Player(QObject):

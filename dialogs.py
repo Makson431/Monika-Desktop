@@ -1,3 +1,4 @@
+import sys
 from dataclasses import replace
 
 from PySide6.QtMultimedia import QMediaDevices
@@ -85,7 +86,7 @@ class Preferences(Window):
         general.addRow(info)
         self.check(audio, "wake_enabled", "Слушать обращение «Моника» на этом компьютере")
         inputs = QComboBox()
-        inputs.addItem("По умолчанию в Windows", "")
+        inputs.addItem("Системный микрофон", "")
         for microphone in QMediaDevices.audioInputs():
             inputs.addItem(microphone.description(), bytes(microphone.id()).hex())
         if cfg.microphone_id and inputs.findData(cfg.microphone_id) < 0:
@@ -96,7 +97,8 @@ class Preferences(Window):
         self.check(audio, "tts", "Озвучивать ответы")
         dev = QComboBox()
         dev.addItem("CPU · int8", "cpu")
-        dev.addItem("CUDA · int8 / FP16", "cuda")
+        if sys.platform != "darwin":
+            dev.addItem("CUDA · int8 / FP16", "cuda")
         dev.setCurrentIndex(max(0, dev.findData(cfg.device)))
         self.widgets["device"] = dev
         audio.addRow("Обработка речи", dev)

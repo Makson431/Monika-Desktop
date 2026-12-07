@@ -1,0 +1,49 @@
+name: Desktop compatibility
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libegl1 libgl1 libxcb-cursor0 libxkbcommon-x11-0 libpulse0 espeak-ng libportaudio2
+      - run: uv sync --locked --python 3.12 --extra build --extra piper
+      - run: uv run --no-sync python -m unittest discover -s tests
+        env:
+          QT_QPA_PLATFORM: offscreen
+      - name: Load the bundled Russian wake model
+        run: uv run --no-sync python -c "from listener import wake_model; assert wake_model()"
+      - name: Build native desktop package
+        run: uv run --no-sync pyinstaller --noconfirm MonikaDesktop.spec
+      - name: Start the packaged application
+        shell: bash
+        run: |
+          binary=dist/MonikaDesktop/MonikaDesktop
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            binary=dist/MonikaDesktop.app/Contents/MacOS/MonikaDesktop
+          fi
+          "$binary" --check-startup
+        env:
+          QT_QPA_PLATFORM: offscreen
+      - name: Archive the native application
+        shell: bash
+        run: |
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            ditto -c -k --keepParent dist/MonikaDesktop.app MonikaDesktop-macOS.zip
+          else
+            tar -C dist -czf MonikaDesktop-Linux.tar.gz MonikaDesktop
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MonikaDesktop-${{ runner.os }}-${{ runner.arch }}
+          path: |
+            MonikaDesktop-macOS.zip
+            MonikaDesktop-Linux.tar.gz
+          if-no-files-found: error

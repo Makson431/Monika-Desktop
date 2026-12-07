@@ -9,10 +9,12 @@ ROOT = Path(__file__).resolve().parent
 EXTERNAL = (
     Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else ROOT
 )
-DATA = (
-    Path(os.environ.get("LOCALAPPDATA", Path.home() / ".local" / "share"))
-    / "MonikaDesktop"
-)
+if sys.platform == "darwin":
+    data_home = Path.home() / "Library/Application Support"
+else:
+    key = "LOCALAPPDATA" if os.name == "nt" else "XDG_DATA_HOME"
+    data_home = Path(os.environ.get(key) or Path.home() / ".local/share")
+DATA = data_home / "MonikaDesktop"
 MODEL = "qwen2.5:7b"
 OLLAMA = "http://localhost:11434"
 EDGE_VOICE = "ru-RU-SvetlanaNeural"
@@ -61,7 +63,7 @@ class Settings:
             ("glitches", 0, 100),
         ):
             setattr(cfg, name, min(high, max(low, getattr(cfg, name))))
-        if cfg.device not in {"cpu", "cuda"}:
+        if sys.platform == "darwin" or cfg.device not in {"cpu", "cuda"}:
             cfg.device = "cpu"
         if cfg.speech_model not in {"small", "medium"}:
             cfg.speech_model = "small"

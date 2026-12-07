@@ -1,4 +1,7 @@
 import asyncio
+import base64
+import os
+import shutil
 import json
 import subprocess
 from dataclasses import dataclass
@@ -93,20 +96,31 @@ def ask(question, context, generating, cancelled, base=OLLAMA, image=None):
 
 
 async def screen_text(image):
+    if os.name == "nt":
+        args = ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+                (ROOT / "screen_text.ps1").read_text(encoding="utf-8")]
+        data = image.encode("ascii")
+        hint = "Проверь языки распознавания Windows."
+    else:
+        executable = shutil.which("tesseract")
+        hint = "Установи Tesseract с языками rus и eng или выполни ollama pull " + VISION_MODEL
+        if executable is None:
+            raise InvalidReply(hint)
+        args = [executable, "stdin", "stdout", "-l", "rus+eng"]
+        data = base64.b64decode(image)
     process = await asyncio.create_subprocess_exec(
-        "powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
-        (ROOT / "screen_text.ps1").read_text(encoding="utf-8"),
+        *args,
         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE, creationflags=subprocess.CREATE_NO_WINDOW,
+        stderr=asyncio.subprocess.PIPE, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
     try:
-        output, _ = await asyncio.wait_for(process.communicate(image.encode("ascii")), 15)
+        output, _ = await asyncio.wait_for(process.communicate(data), 15)
     finally:
         if process.returncode is None:
             process.kill()
             await process.wait()
     if process.returncode:
-        raise InvalidReply("Проверь язык распознавания Windows или установи ollama pull " + VISION_MODEL)
+        raise InvalidReply(hint)
     return output.decode("utf-8").strip()[:6000]
 
 
