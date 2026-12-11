@@ -2,6 +2,8 @@ import fnmatch
 import os
 import re
 import shutil
+import sys
+from urllib.parse import unquote as decode_uri, urlsplit
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -76,6 +78,11 @@ def file_path(value):
     value = unquote(value)
     if not value:
         raise ValueError("Укажи путь к файлу или папке. Примеры: /файлы")
+    if sys.platform.startswith("linux") and value.startswith("file:"):
+        uri = urlsplit(value)
+        if uri.netloc not in ("", "localhost") or not uri.path.startswith("/") or uri.query or uri.fragment:
+            raise ValueError("Укажи локальный путь Linux или ссылку file:/// на файл.")
+        return Path(os.path.abspath(decode_uri(uri.path)))
     return Path(os.path.abspath(Path(os.path.expandvars(value)).expanduser()))
 
 
@@ -137,7 +144,7 @@ def parse_file_command(line):
 
 def _search(command, cancel):
     roots = [file_path(command.target)] if command.target else disk_roots()
-    pattern = command.source.casefold()
+    pattern = os.path.normcase(command.source) if sys.platform.startswith("linux") else command.source.casefold()
     found = []
     for root in roots:
         check_cancelled(cancel)
@@ -150,6 +157,8 @@ def _search(command, cancel):
             for name in directories:
                 try:
                     item = Path(folder) / name
+                    if sys.platform.startswith("linux") and not command.target and item in (Path("/proc"), Path("/sys"), Path("/dev")):
+                        continue
                     if not item.is_symlink() and not (getattr(item.lstat(), "st_file_attributes", 0) & 0x400):
                         visible.append(name)
                 except OSError:
@@ -157,7 +166,8 @@ def _search(command, cancel):
             directories[:] = visible
             for name in files:
                 check_cancelled(cancel)
-                if fnmatch.fnmatchcase(name.casefold(), pattern):
+                candidate = name if sys.platform.startswith("linux") else name.casefold()
+                if fnmatch.fnmatchcase(candidate, pattern):
                     found.append(str(Path(folder) / name))
                     if len(found) >= 80:
                         return Reply("Первые 80 найденных файлов:\n" + "\n".join(found)[:10000])
@@ -239,7 +249,7 @@ def run_file_command(command, cancel, generating=None, progress=None):
             path.unlink()
         return Reply(f"Удалила:\n{path}")
     target_value = Path(os.path.expandvars(command.target)).expanduser()
-    target = file_path(command.target) if operation != "rename" or target_value.is_absolute() else path.parent / target_value
+    target = file_path(command.target) if operation != "rename" or target_value.is_absolute() or command.target.startswith("file:") else path.parent / target_value
     if target.is_dir():
         target /= path.name
     if target == path:

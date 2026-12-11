@@ -4,8 +4,8 @@ import threading
 import time
 from dataclasses import replace
 
-from PySide6.QtCore import QMicrophonePermission, QBuffer, QIODevice, QObject, Qt, QTimer
-from PySide6.QtGui import QCursor
+from PySide6.QtCore import QMicrophonePermission, QObject, Qt, QTimer
+from screen_capture import capture_screens, capture_wayland, uses_portal
 from PySide6.QtWidgets import QApplication, QDialog, QFileDialog, QInputDialog, QMenu, QSystemTrayIcon
 
 from file_editor import Document, generate_file, review, validate_python
@@ -177,17 +177,20 @@ class Assistant(QObject):
         job, token = self.generation, self.cancel
 
         picture = None
+        portal = False
         if self.panel.watching:
             from actions import is_file_request
         if self.panel.watching and not text.startswith("/") and not is_file_request(text):
             try:
-                picture = self.screen_image()
+                portal = uses_portal()
+                if not portal:
+                    picture = self.screen_image()
             except OSError as exc:
                 self.busy = False
                 self.status(ONLINE)
                 self.panel.notice_text(str(exc))
                 return
-        self.screen_job = bool(picture)
+        self.screen_job = portal or bool(picture)
         self.next_screen = time.monotonic() + 60
 
         def generate():
@@ -199,12 +202,13 @@ class Assistant(QObject):
             )
             if local is not None:
                 return local
+            frame = capture_wayland(token) if portal else picture
             return ask(
                 text,
                 memory.context(),
                 lambda: self.workers.event.emit(job, "generating", None),
                 token,
-                **({"image": picture} if picture else {}),
+                **({"image": frame} if frame else {}),
             )
 
         self.workers.submit("brain", job, token, generate)
@@ -398,23 +402,11 @@ class Assistant(QObject):
             self.next_screen = 0
 
     def screen_image(self):
-        screen = self.app.screenAt(QCursor.pos()) or self.app.primaryScreen()
         if sys.platform == "darwin":
             import Quartz
             if not Quartz.CGPreflightScreenCaptureAccess() and not Quartz.CGRequestScreenCaptureAccess():
-                raise OSError("Разреши запись экрана в настройках конфиденциальности macOS и перезапусти Монику.")
-        shot = screen.grabWindow(0)
-        if shot.isNull():
-            if sys.platform.startswith("linux"):
-                raise OSError("Рабочий стол не предоставил снимок. Для просмотра всего экрана используй сеанс Xorg.")
-            raise OSError("Не удалось получить снимок экрана.")
-        if shot.width() > 1600:
-            shot = shot.scaledToWidth(1600, Qt.TransformationMode.SmoothTransformation)
-        buffer = QBuffer()
-        buffer.open(QIODevice.OpenModeFlag.WriteOnly)
-        if not shot.save(buffer, "JPEG", 88):
-            raise OSError("Не удалось подготовить снимок экрана.")
-        return bytes(buffer.data().toBase64()).decode("ascii")
+                raise OSError("Разреши запись экрана в настройках конфиденциальности macOS.")
+        return capture_screens(self.app.screens())
 
     def observe(self, now):
         if (not self.panel.watching or now < self.next_screen or self.busy
@@ -422,8 +414,9 @@ class Assistant(QObject):
             or self.wake_deadline or self.panel.entry.text().strip()):
             return
         self.next_screen = now + 60
+        portal = uses_portal()
         try:
-            picture = self.screen_image()
+            picture = None if portal else self.screen_image()
         except OSError as exc:
             self.set_watching(False)
             self.panel.notice_text(str(exc))
@@ -436,7 +429,8 @@ class Assistant(QObject):
                   "Если видна конкретная ошибка в коде, укажи фрагмент и предложи исправление. "
                   "Если текст неразборчив, скажи об этом. Не повторяй личные данные.")
         self.workers.submit("screen", self.generation, token,
-                            lambda: ask(prompt, [], lambda: None, token, image=picture))
+                            lambda: ask(prompt, [], lambda: None, token,
+                                        image=capture_wayland(token) if portal else picture))
 
     def tick(self):
         now = time.monotonic()

@@ -6,6 +6,7 @@ import json
 import os
 import re
 import shutil
+import stat
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -32,6 +33,8 @@ class Document:
         path = Path(name).resolve()
         if not path.exists():
             return cls(path, None, "utf-8", "")
+        if os.name == "posix" and not stat.S_ISREG(path.stat().st_mode):
+            raise ValueError("Для чтения и редактирования укажи обычный файл.")
         with path.open("rb") as stream:
             raw = stream.read(128001)
         if len(raw) > 128000:

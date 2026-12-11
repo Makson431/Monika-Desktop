@@ -7,43 +7,70 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-15]
+        os: ${{ fromJSON(startsWith(github.ref, 'refs/tags/') && '["ubuntu-24.04","windows-2022"]' || '["ubuntu-24.04","windows-2022","macos-15"]') }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
       - if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libegl1 libgl1 libxcb-cursor0 libxkbcommon-x11-0 libpulse0 espeak-ng libportaudio2
+        run: sudo apt-get update && sudo apt-get install -y libegl1 libgl1 libxcb-cursor0 libxkbcommon-x11-0 libpulse0 espeak-ng libportaudio2 xvfb xauth
       - run: uv sync --locked --python 3.12 --extra build --extra piper
       - run: uv run --no-sync python -m unittest discover -s tests
         env:
           QT_QPA_PLATFORM: offscreen
+      - name: Capture the Linux X11 desktop
+        if: runner.os == 'Linux'
+        env:
+          QT_QPA_PLATFORM: xcb
+        run: xvfb-run -a uv run --no-sync python -c "from PySide6.QtWidgets import QApplication; from screen_capture import capture_screens; app = QApplication([]); assert capture_screens(app.screens())"
       - name: Load the bundled Russian wake model
         run: uv run --no-sync python -c "from listener import wake_model; assert wake_model()"
       - name: Build native desktop package
         run: uv run --no-sync pyinstaller --noconfirm MonikaDesktop.spec
-      - name: Start the packaged application
-        shell: bash
+      - name: Assemble and verify Linux launcher
+        if: runner.os == 'Linux'
         run: |
-          binary=dist/MonikaDesktop/MonikaDesktop
-          if [[ "$RUNNER_OS" == macOS ]]; then
-            binary=dist/MonikaDesktop.app/Contents/MacOS/MonikaDesktop
-          fi
-          "$binary" --check-startup
+          mv dist/MonikaDesktop Linux/
+          sh Linux/Start-Monika.sh --check-startup
+          tar czf MonikaDesktop-Linux.tar.gz Linux
         env:
           QT_QPA_PLATFORM: offscreen
-      - name: Archive the native application
-        shell: bash
+      - name: Assemble and verify Windows launcher
+        if: runner.os == 'Windows'
+        shell: pwsh
         run: |
-          if [[ "$RUNNER_OS" == macOS ]]; then
-            ditto -c -k --keepParent dist/MonikaDesktop.app MonikaDesktop-macOS.zip
-          else
-            tar -C dist -czf MonikaDesktop-Linux.tar.gz MonikaDesktop
-          fi
+          Move-Item -LiteralPath dist/MonikaDesktop -Destination Windows/
+          cmd /c Windows\\Start-Monika.cmd --check-startup
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          7z a -tzip MonikaDesktop-Windows.zip Windows
+        env:
+          QT_QPA_PLATFORM: offscreen
+      - name: Verify and archive macOS app
+        if: runner.os == 'macOS'
+        run: |
+          dist/MonikaDesktop.app/Contents/MacOS/MonikaDesktop --check-startup
+          ditto -c -k --keepParent dist/MonikaDesktop.app MonikaDesktop-macOS.zip
+        env:
+          QT_QPA_PLATFORM: offscreen
       - uses: actions/upload-artifact@v4
         with:
           name: MonikaDesktop-${{ runner.os }}-${{ runner.arch }}
           path: |
-            MonikaDesktop-macOS.zip
-            MonikaDesktop-Linux.tar.gz
+            MonikaDesktop-*.zip
+            MonikaDesktop-*.tar.gz
           if-no-files-found: error
+
+  release:
+    needs: desktop
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+      - name: Publish desktop downloads
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" MonikaDesktop-Linux.tar.gz MonikaDesktop-Windows.zip --repo "$GITHUB_REPOSITORY" --verify-tag --title "Monika Desktop $GITHUB_REF_NAME" --notes "Windows x64 и Linux x86-64. Распакуйте архив и откройте файл Start-Monika в папке своей системы."

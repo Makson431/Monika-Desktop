@@ -1,6 +1,9 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")"
+if [ "$(uname -s)" != Darwin ]; then
+    exec sh Linux/Start-Monika.sh "$@"
+fi
 # Finder and some launchers do not inherit the interactive shell's PATH.
 export PATH="$PATH:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin"
 if ! command -v uv >/dev/null 2>&1; then
@@ -18,7 +21,3 @@ if [ "$(uname -s)" = Darwin ]; then
     fi
     exec open "$bundle"
 fi
-if [ -n "${WAYLAND_DISPLAY:-}" ] && [ -n "${DISPLAY:-}" ]; then
-    export QT_QPA_PLATFORM="${QT_QPA_PLATFORM:-xcb}"
-fi
-exec uv run --locked --python 3.12 --extra piper python main.py
