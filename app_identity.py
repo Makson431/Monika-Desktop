@@ -5,6 +5,8 @@ from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 
+from contextlib import contextmanager
+
 import pythoncom
 import win32api
 import winreg
@@ -51,18 +53,31 @@ def version_fields(path):
     return values
 
 
-def shortcut_target(path):
-    pythoncom.CoInitialize()
+@contextmanager
+def com_apartment():
     try:
-        link = pythoncom.CoCreateInstance(shell.CLSID_ShellLink, None,
-                                          pythoncom.CLSCTX_INPROC_SERVER, shell.IID_IShellLink)
-        link.QueryInterface(pythoncom.IID_IPersistFile).Load(str(path))
-        target, _ = link.GetPath(0)
-        return Path(os.path.expandvars(target)) if target else None, link.GetArguments()
+        pythoncom.CoInitializeEx(pythoncom.COINIT_APARTMENTTHREADED)
+    except pythoncom.com_error as exc:
+        if exc.hresult != -2147417850:  # RPC_E_CHANGED_MODE: the thread already uses MTA.
+            raise
+        yield
+    else:
+        try:
+            yield
+        finally:
+            pythoncom.CoUninitialize()
+
+
+def shortcut_target(path):
+    try:
+        with com_apartment():
+            link = pythoncom.CoCreateInstance(shell.CLSID_ShellLink, None,
+                                              pythoncom.CLSCTX_INPROC_SERVER, shell.IID_IShellLink)
+            link.QueryInterface(pythoncom.IID_IPersistFile).Load(str(path))
+            target, _ = link.GetPath(0)
+            return Path(os.path.expandvars(target)) if target else None, link.GetArguments()
     except (OSError, pythoncom.com_error):
         return None, ""
-    finally:
-        pythoncom.CoUninitialize()
 
 
 def reg_string(key, name):

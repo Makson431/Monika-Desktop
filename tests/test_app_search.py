@@ -19,7 +19,7 @@ class SpokenApps(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.root = Path(tmp.name)
+        self.root = Path(tmp.name).resolve()
         self.roots = self.enterContext(patch("app_search.drive_roots", return_value=[self.root]))
         names = ["Discord", "Visual Studio Code", "Google Chrome", "Roblox Player",
                  "Studio Green", "Studio Blue"]

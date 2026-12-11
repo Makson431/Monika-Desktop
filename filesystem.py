@@ -144,7 +144,7 @@ def parse_file_command(line):
 
 def _search(command, cancel):
     roots = [file_path(command.target)] if command.target else disk_roots()
-    pattern = os.path.normcase(command.source) if sys.platform.startswith("linux") else command.source.casefold()
+    pattern = command.source.casefold()
     found = []
     for root in roots:
         check_cancelled(cancel)
@@ -166,8 +166,7 @@ def _search(command, cancel):
             directories[:] = visible
             for name in files:
                 check_cancelled(cancel)
-                candidate = name if sys.platform.startswith("linux") else name.casefold()
-                if fnmatch.fnmatchcase(candidate, pattern):
+                if fnmatch.fnmatchcase(name.casefold(), pattern):
                     found.append(str(Path(folder) / name))
                     if len(found) >= 80:
                         return Reply("Первые 80 найденных файлов:\n" + "\n".join(found)[:10000])

@@ -43,7 +43,8 @@ class LinuxFiles(unittest.TestCase):
             (directory / path.name.upper()).touch()
             listed = command(f'Найди файл "*.txt" в "{tmp}"')
             self.assertIn(path.name, listed)
-            self.assertNotIn(path.name.upper(), listed)
+            self.assertIn(path.name.upper(), listed)
+            self.assertEqual(path.read_text("utf8"), "Привет")
             fifo = directory / "fifo"
             os.mkfifo(fifo)
             with self.assertRaises(ValueError):
