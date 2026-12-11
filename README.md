@@ -26,7 +26,7 @@ sh Start-Monika.sh
 На Linux используй графический сеанс. В X11 Моника собирает изображение со всех мониторов. В Wayland она запрашивает снимок всего рабочего стола через xdg-desktop-portal и модуль твоего рабочего стола (GNOME, KDE или wlroots). Если система спросит разрешение, подтверди его. Для движения по верхним краям всех окон используй сеанс Xorg/X11. Для Ubuntu 24.04 Desktop дополнительные пакеты для Qt, запуска файлов, русского OCR и запасного голоса можно установить так:
 
 ~~~sh
-sudo apt install libxcb-cursor0 libxkbcommon-x11-0 libegl1 libgl1 libpulse0 libglib2.0-bin xdg-utils tesseract-ocr tesseract-ocr-rus tesseract-ocr-eng espeak-ng
+sudo apt install libxcb-cursor0 libxcb-icccm4 libxcb-keysyms1 libxcb-shape0 libxcb-xinerama0 libxcb-xkb1 libxcb-render-util0 libxkbcommon-x11-0 libegl1 libgl1 libpulse0 libglib2.0-bin xdg-utils tesseract-ocr tesseract-ocr-rus tesseract-ocr-eng espeak-ng
 ~~~
 
 Для диалога запусти локальную Ollama и загрузи текстовую модель. Вторая команда добавляет модель для комментариев к изображению. При её отсутствии Моника может распознать текст через Tesseract. На Mac его можно установить командой `brew install tesseract tesseract-lang`.

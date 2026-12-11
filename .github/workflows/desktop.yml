@@ -13,7 +13,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
       - if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libegl1 libgl1 libxcb-cursor0 libxkbcommon-x11-0 libpulse0 espeak-ng libportaudio2 xvfb xauth
+        run: sudo apt-get update && sudo apt-get install -y libegl1 libgl1 libxcb-cursor0 libxcb-icccm4 libxcb-keysyms1 libxcb-shape0 libxcb-xinerama0 libxcb-xkb1 libxcb-render-util0 libxkbcommon-x11-0 libpulse0 espeak-ng libportaudio2 xvfb xauth
       - run: uv sync --locked --python 3.12 --extra build --extra piper
       - run: uv run --no-sync python -m unittest discover -s tests
         env:
@@ -21,6 +21,7 @@ jobs:
       - name: Capture the Linux X11 desktop
         if: runner.os == 'Linux'
         env:
+          QT_DEBUG_PLUGINS: 1
           QT_QPA_PLATFORM: xcb
         run: xvfb-run -a uv run --no-sync python -c "from PySide6.QtWidgets import QApplication; from screen_capture import capture_screens; app = QApplication([]); assert capture_screens(app.screens())"
       - name: Load the bundled Russian wake model
@@ -73,4 +74,4 @@ jobs:
       - name: Publish desktop downloads
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" MonikaDesktop-Linux.tar.gz MonikaDesktop-Windows.zip --repo "$GITHUB_REPOSITORY" --verify-tag --title "Monika Desktop $GITHUB_REF_NAME" --notes "Windows x64 и Linux x86-64. Распакуйте архив и откройте файл Start-Monika в папке своей системы."
+        run: gh release create "$GITHUB_REF_NAME" MonikaDesktop-Linux.tar.gz MonikaDesktop-Windows.zip --repo "$GITHUB_REPOSITORY" --verify-tag --title "Monika Desktop $GITHUB_REF_NAME" --notes "Windows x64 Рё Linux x86-64. Р Р°СЃРїР°РєСѓР№С‚Рµ Р°СЂС…РёРІ Рё РѕС‚РєСЂРѕР№С‚Рµ С„Р°Р№Р» Start-Monika РІ РїР°РїРєРµ СЃРІРѕРµР№ СЃРёСЃС‚РµРјС‹."
