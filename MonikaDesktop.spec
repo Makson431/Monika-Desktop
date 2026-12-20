@@ -14,7 +14,7 @@ datas = [(str(project / "reference_worker.py"), "."),
          (str(project / "screen_text.ps1"), "."),
          (str(project / "README.md"), ".")]
 binaries = [(str(find_uv_bin()), "tools")]
-hidden = ["truststore", "av", "edge_tts", "huggingface_hub", "tokenizers"]
+hidden = ["truststore", "av", "edge_tts", "huggingface_hub", "tokenizers", "pyflakes.checker"]
 if sys.platform == "win32":
     hidden += ["win32com.client", "pythoncom", "win32api", "win32gui", "win32process", "pywintypes", "win32timezone", "win32con"]
 if sys.platform == "darwin":
@@ -22,7 +22,7 @@ if sys.platform == "darwin":
     binaries += pyside6_library_info.collect_plugins("permissions")
     # Vosk 0.3.44 loads this Mach-O library by its nonstandard suffix.
     binaries.append((str(Path(find_spec("vosk").origin).parent / "libvosk.dyld"), "vosk"))
-packages = ["vosk", "faster_whisper", "ctranslate2", "onnxruntime", "edge_tts"]
+packages = ["vosk", "faster_whisper", "ctranslate2", "onnxruntime", "edge_tts", "espeakng_loader"]
 if find_spec("piper"):
     packages.append("piper")
     datas += copy_metadata("piper-tts")
@@ -33,7 +33,7 @@ for package in packages:
     hidden += modules
 # В переносимом выпуске остаются METADATA и лицензии фактических зависимостей.
 distributions = ["faster-whisper", "edge-tts", "httpx", "PySide6", "Pillow", "truststore",
-                 "PyInstaller", "uv"]
+                 "PyInstaller", "uv", "pyflakes", "espeakng-loader"]
 if sys.platform == "win32":
     distributions.append("pywin32")
     python_license = Path(sys.base_prefix) / "LICENSE.txt"

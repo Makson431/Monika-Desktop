@@ -1,4 +1,6 @@
 from collections import deque
+import queue
+import sqlite3
 import sys
 import threading
 import time
@@ -9,11 +11,10 @@ from screen_capture import capture_screens, capture_wayland, uses_portal
 from PySide6.QtWidgets import QApplication, QDialog, QFileDialog, QInputDialog, QMenu, QSystemTrayIcon
 
 from file_editor import Document, generate_file, review, validate_python
-from ide import open_pycharm
 from animation import Animator, Artwork
 from brain import ConnectionLost, ask
 from character import Character
-from dialogs import Journal, Preferences
+from dialogs import Journal, PackageDialog, Preferences
 from emotions import Emotion, NAMES
 from interface import (
     GENERATE,
@@ -62,6 +63,8 @@ class Assistant(QObject):
         self.mic_fault = False
         self.mic_permission_pending = False
         self.screen_job = False
+        self.private_reply = False
+        self.package_dialog = None
         self.next_screen = 0
         self.anchor = None
         self.closing = False
@@ -142,11 +145,13 @@ class Assistant(QObject):
 
     def interrupt(self):
         self.cancel.set()
+        if self.package_dialog is not None:
+            self.package_dialog.reject()
         self.cancel = threading.Event()
         self.generation += 1
         self.busy = False
         self.wake_since = self.wake_deadline = 0
-        self.decoding = self.screen_job = False
+        self.decoding = self.screen_job = self.private_reply = False
         self.pending_voice.clear()
         self.recorder.stop(discard=True)
         self.player.stop()
@@ -154,6 +159,31 @@ class Assistant(QObject):
         self.pet.moves.touch()
         self.panel.notice_text("")
         self.status(ONLINE)
+
+    def _package_options(self, job, token):
+        def confirm(environment, packages, manifests):
+            answer = queue.Queue(maxsize=1)
+            self.workers.event.emit(job, "confirm_packages", (environment, packages, manifests, answer))
+            while not token.is_set():
+                try:
+                    return answer.get(timeout=0.1)
+                except queue.Empty:
+                    continue
+            raise InterruptedError
+
+        return dict(confirm=confirm, progress=lambda text: self.workers.event.emit(job, "progress", text))
+
+    def _confirm_packages(self, environment, packages, manifests, answer):
+        dialog = PackageDialog(self.panel, environment, packages, manifests)
+        self.package_dialog = dialog
+
+        def finished(code):
+            self.package_dialog = None
+            answer.put_nowait(code == QDialog.DialogCode.Accepted)
+            dialog.deleteLater()
+
+        dialog.finished.connect(finished)
+        dialog.open()
 
     def send(self, text, voice=False):
         text = text.strip()
@@ -178,9 +208,9 @@ class Assistant(QObject):
 
         picture = None
         portal = False
-        if self.panel.watching:
-            from actions import is_file_request
-        if self.panel.watching and not text.startswith("/") and not is_file_request(text):
+        from actions import is_file_request
+        self.private_reply = is_file_request(text)
+        if self.panel.watching and not text.startswith("/") and not self.private_reply:
             try:
                 portal = uses_portal()
                 if not portal:
@@ -198,7 +228,7 @@ class Assistant(QObject):
             local = run_command(
                 text, cfg, memory, cancel=token,
                 generating=lambda: self.workers.event.emit(job, "generating", None),
-                progress=lambda message: self.workers.event.emit(job, "progress", message),
+                **self._package_options(job, token),
             )
             if local is not None:
                 return local
@@ -221,45 +251,47 @@ class Assistant(QObject):
         elif kind == "progress":
             self.status(GENERATE)
             self.panel.notice_text(str(result))
+        elif kind == "confirm_packages":
+            self._confirm_packages(*result)
         elif kind == "brain":
             self.reply = result
-            if not self.screen_job:
-                self.memory.turn(self.question, result.text)
             self.pet.set_mood(result.emotion)
             self.pet.moves.seated = result.pose == "sit"
             self.panel.show_answer(result.text)
-            if self.cfg.tts and (not self.screen_job or self.cfg.piper_model):
-                self.status(GENERATE)
-                rate, model, token = self.cfg.rate, self.cfg.piper_model, self.cancel
-                self.workers.submit(
-                    "voice",
-                    job,
-                    token,
-                    lambda: synthesize(result.text, rate, model, token),
-                )
-            else:
-                self._spoken()
+            if not self.screen_job:
+                try:
+                    self.memory.turn(self.question, result.text)
+                except sqlite3.Error:
+                    self.panel.notice_text("Не удалось сохранить ответ в истории.")
+            self._read_answer(job, result.text)
         elif kind == "editor":
             doc, content = result
             try:
                 if review(self.panel, doc, content) and job == self.generation:
                     doc.save(content)
-                    self.panel.show_answer(f"Сохранила изменения в {doc.path}")
-                    open_pycharm(doc.path)
+                    from actions import open_code
+                    token = self.cancel
+                    self.workers.submit("brain", job, token, lambda: open_code(
+                        doc.path, token, **self._package_options(job, token), edited=True
+                    ))
+                    return
             except (ValueError, OSError) as exc:
                 self.panel.notice_text(str(exc))
-            finally:
-                if job == self.generation:
-                    self.busy = False
-                    self.status(ONLINE)
+            if job == self.generation:
+                self.busy = False
+                self.status(ONLINE)
         elif kind == "voice":
+            if result.notice:
+                self.panel.notice_text(result.notice)
             self.player.play(result, self.cfg.volume)
         elif kind == "screen":
-            self.screen_job = self.busy = False
-            self.status(ONLINE)
+            self.reply = None
             if self.panel.watching and not self.panel.entry.text().strip():
                 self.panel.question = ""
                 self.panel.show_answer(result.text)
+                self._read_answer(job, result.text)
+            else:
+                self._spoken()
         elif kind == "whisper":
             self.decoding = False
             transcript, ended, duration = result
@@ -299,12 +331,23 @@ class Assistant(QObject):
                     self.panel.entry.setText(self.question)
                     self.panel.entry.selectAll()
 
+    def _read_answer(self, job, text):
+        if not self.cfg.tts:
+            self._spoken()
+            return
+        self.status(GENERATE)
+        rate, model, token = self.cfg.rate, self.cfg.piper_model, self.cancel
+        private = self.screen_job or self.private_reply
+        self.workers.submit("voice", job, token, lambda: synthesize(
+            text, rate, model, token, local_only=private
+        ))
+
     def _speaking(self):
         self.pet.moves.preview = None
         self.status(SPEAK)
 
     def _spoken(self):
-        self.busy = self.screen_job = False
+        self.busy = self.screen_job = self.private_reply = False
         self.status(ONLINE)
         if self.reply:
             if self.reply.animation != "IDLE":
@@ -604,7 +647,8 @@ class Assistant(QObject):
         except (ValueError, OSError) as exc:
             self.panel.notice_text(str(exc))
             return
-        self.busy = True
+        self.busy = self.private_reply = True
+        self.question = self.panel.question = f"Редактирование файла {doc.path.name}"
         self.status(GENERATE)
         token = self.cancel
 
@@ -644,6 +688,8 @@ class Assistant(QObject):
         self.timer.stop()
         self.workers.closed.set()
         self.cancel.set()
+        if self.package_dialog is not None:
+            self.package_dialog.reject()
         self.recorder.stop(discard=True)
         stop_installers()
         self.player.stop()
@@ -664,9 +710,14 @@ def main():
         import tempfile
         from pathlib import Path
         from listener import wake_model
+        from voice import bundled_audio
 
         with tempfile.TemporaryDirectory() as directory:
             wake_model()
+            validate_python("print('OK')", "smoke.py", check_names=True)
+            speech = bundled_audio("Проверка голоса.", 0, threading.Event())
+            if not speech.levels.any():
+                raise RuntimeError("Встроенный голос вернул тишину.")
             app.assistant = Assistant(app, Settings(wake_enabled=False, tts=False),
                                       Memory(Path(directory) / "smoke.sqlite3"))
             QTimer.singleShot(400, lambda: app.exit(0))

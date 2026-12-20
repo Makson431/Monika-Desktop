@@ -1,20 +1,22 @@
 import asyncio
+import ctypes
+import io
 import os
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
-import io
 import threading
 import time
 import wave
-from urllib.request import getproxies
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
+from urllib.request import getproxies
 
 import numpy as np
-from PySide6.QtCore import QByteArray, QBuffer, QIODevice, QObject, QUrl, Signal
+from PySide6.QtCore import QByteArray, QBuffer, QIODevice, QObject, QTimer, QUrl, Signal
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer, QMediaDevices
 
 from jobs import cancellable
@@ -26,12 +28,15 @@ class Speech:
     wave: bytes
     levels: np.ndarray
     interval: float = 0.020
+    notice: str = ""
 
 
 def pack_speech(pcm, sample_rate):
     samples = np.asarray(pcm, dtype="<i2").reshape(-1)
     if not len(samples):
         raise ValueError("Сервис вернул пустой звук.")
+    if not np.any(samples):
+        raise ValueError("Синтезатор вернул тишину.")
     width = max(1, round(sample_rate * 0.020))
     padded = np.pad(samples.astype(np.float32) / 32768, (0, (-len(samples)) % width))
     rms = np.sqrt(np.mean(padded.reshape(-1, width) ** 2, axis=1))
@@ -83,7 +88,8 @@ async def edge_audio(text, rate, cancel):
                 raw.extend(item["data"])
         return bytes(raw)
 
-    return await cancellable(asyncio.wait_for(collect(), timeout=max(6, min(30, len(text) / 50))), cancel)
+    timeout = max(8, min(45, len(text) / 50))
+    return await cancellable(asyncio.wait_for(collect(), timeout=timeout), cancel)
 
 
 def windows_audio(text, rate, cancel):
@@ -94,19 +100,24 @@ def windows_audio(text, rate, cancel):
     try:
         voice = Dispatch("SAPI.SpVoice")
         voices = voice.GetVoices("Language=419")
-        if voices.Count:
-            voice.Voice = voices.Item(0)
+        if not voices.Count:
+            raise OSError("В Windows отсутствует русский голос SAPI.")
+        voice.Voice = voices.Item(0)
         stream = Dispatch("SAPI.SpMemoryStream")
         fmt = Dispatch("SAPI.SpAudioFormat")
         fmt.Type = 22  # SAFT22kHz16BitMono
         stream.Format = fmt
         voice.AudioOutputStream = stream
         voice.Rate = round(rate / 10)
+        deadline = time.monotonic() + 15 + len(text) / 80
         voice.Speak(text, 17)  # asynchronous, literal text
         while not voice.WaitUntilDone(80):
             if cancel.is_set():
                 voice.Speak("", 3)
                 raise InterruptedError
+            if time.monotonic() > deadline:
+                voice.Speak("", 3)
+                raise TimeoutError("Системный голос Windows не ответил.")
         pcm = np.frombuffer(bytes(stream.GetData()), dtype="<i2")
         return pack_speech(pcm, 22050)
     finally:
@@ -134,11 +145,14 @@ def system_audio(text, rate, cancel):
                 raise OSError("Для автономной озвучки установи espeak-ng или выбери голос Piper.")
             output = Path(folder) / "reply.wav"
             args = [engine, "-v", "ru", "-s", speed, "-w", str(output), "-f", str(source)]
+        deadline = time.monotonic() + 15 + len(text) / 80
         with subprocess.Popen(args) as process:
             try:
                 while process.poll() is None:
                     if cancel.wait(0.08):
                         raise InterruptedError
+                    if time.monotonic() > deadline:
+                        raise TimeoutError("Системный синтезатор не ответил.")
                 if process.returncode:
                     raise OSError("Системный синтезатор не смог озвучить ответ.")
             finally:
@@ -147,55 +161,185 @@ def system_audio(text, rate, cancel):
         return decode_mp3(output.read_bytes())
 
 
-def synthesize(text, rate, model_path, cancel: threading.Event):
-    if cancel.is_set():
-        raise InterruptedError
-    if model_path:
-        try:
-            from piper import PiperVoice, SynthesisConfig
-        except ImportError as exc:
-            raise ValueError(
-                "Установи дополнение Piper по инструкции README или очисти поле локального голоса."
-            ) from exc
+_espeak_lock = threading.Lock()
+_AudioCallback = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p)
 
-        path = Path(model_path)
-        if (
-            path.suffix.lower() != ".onnx"
-            or not path.is_file()
-            or not Path(str(path) + ".json").is_file()
-        ):
-            raise ValueError("Для Piper выбери файл .onnx с соседним .onnx.json.")
-        voice = PiperVoice.load(path)
-        chunks = []
-        config = SynthesisConfig(length_scale=1 / (1 + rate / 100))
-        for chunk in voice.synthesize(text, syn_config=config):
+
+@lru_cache(maxsize=1)
+def _espeak():
+    import espeakng_loader
+
+    lib = ctypes.CDLL(espeakng_loader.get_library_path())
+    lib.espeak_Initialize.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_char_p, ctypes.c_int]
+    lib.espeak_SetVoiceByName.argtypes = [ctypes.c_char_p]
+    lib.espeak_SetParameter.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int]
+    lib.espeak_SetSynthCallback.argtypes = [_AudioCallback]
+    lib.espeak_SetSynthCallback.restype = None
+    lib.espeak_Synth.argtypes = [
+        ctypes.c_char_p, ctypes.c_size_t, ctypes.c_uint, ctypes.c_int,
+        ctypes.c_uint, ctypes.c_uint, ctypes.c_void_p, ctypes.c_void_p,
+    ]
+    root = str(Path(espeakng_loader.get_data_path()).parent)
+    if os.name == "nt":
+        # eSpeak на Windows открывает словари через узкий файловый API C.
+        # Короткий путь помогает в каталогах с нелатинским именем пользователя.
+        import pywintypes
+        import win32api
+
+        try:
+            root = win32api.GetShortPathName(root)
+        except pywintypes.error:
+            pass
+        data_path = root.encode("mbcs")
+    else:
+        data_path = os.fsencode(root)
+    # AUDIO_OUTPUT_SYNCHRONOUS и espeakINITIALIZE_DONT_EXIT. Ошибка данных
+    # должна вернуть управление приложению, а не завершить весь процесс.
+    hz = lib.espeak_Initialize(2, 100, data_path, 0x8000)
+    if hz <= 0 or lib.espeak_SetVoiceByName(b"ru"):
+        raise OSError("Не удалось загрузить русский голос eSpeak NG.")
+    return lib, hz
+
+
+def bundled_audio(text, rate, cancel):
+    """Резервный синтез без сети, системных голосов и загрузки моделей."""
+    chunks = []
+
+    @_AudioCallback
+    def collect(samples, count, _events):
+        if cancel.is_set():
+            return 1
+        if samples and count > 0:
+            chunks.append(ctypes.string_at(samples, 2 * count))
+        return 0
+
+    # У eSpeak один глобальный обработчик. Он нужен только во время синхронного вызова.
+    with _espeak_lock:
+        if cancel.is_set():
+            raise InterruptedError
+        lib, hz = _espeak()
+        if lib.espeak_SetParameter(1, round(165 * (1 + rate / 100)), 0):
+            raise OSError("Не удалось задать скорость eSpeak NG.")
+        data = text.encode("utf-8")
+        lib.espeak_SetSynthCallback(collect)
+        try:
+            # espeakCHARS_UTF8 | espeakENDPAUSE. Текст передаётся без разбора SSML.
+            result = lib.espeak_Synth(data, len(data) + 1, 0, 1, 0, 0x1001, None, None)
+        finally:
+            lib.espeak_SetSynthCallback(_AudioCallback())
+        if cancel.is_set():
+            raise InterruptedError
+        if result:
+            raise OSError("Ошибка синтеза eSpeak NG.")
+    return pack_speech(np.frombuffer(b"".join(chunks), dtype="<i2"), hz)
+
+
+def piper_audio(text, rate, model_path, cancel):
+    path = Path(model_path)
+    if (
+        path.suffix.lower() != ".onnx"
+        or not path.is_file()
+        or not Path(str(path) + ".json").is_file()
+    ):
+        raise ValueError("Для Piper выбери файл .onnx с соседним .onnx.json.")
+    from piper import PiperVoice, SynthesisConfig
+
+    voice = PiperVoice.load(path)
+    chunks = []
+    config = SynthesisConfig(length_scale=1 / (1 + rate / 100))
+    for chunk in voice.synthesize(text, syn_config=config):
+        if cancel.is_set():
+            raise InterruptedError
+        chunks.append(chunk.audio_int16_array)
+    if not chunks:
+        raise ValueError("Локальный голос вернул пустой звук.")
+    return pack_speech(np.concatenate(chunks), voice.config.sample_rate)
+
+
+def reference_audio(text, rate, files, cancel):
+    from reference_voice import generate
+
+    raw = generate(text, rate, files, cancel)
+    with wave.open(io.BytesIO(raw)) as wav:
+        if wav.getsampwidth() != 2 or wav.getnchannels() != 1:
+            raise ValueError("Ожидался монофонический WAV PCM16.")
+        samples = np.frombuffer(wav.readframes(wav.getnframes()), dtype="<i2")
+        return pack_speech(samples, wav.getframerate())
+
+
+def online_audio(text, rate, cancel):
+    global _edge_retry_at
+    for attempt in range(2):
+        try:
+            raw = asyncio.run(edge_audio(text, rate, cancel))
             if cancel.is_set():
                 raise InterruptedError
-            chunks.append(chunk.audio_int16_array)
-        if not chunks:
-            raise ValueError("Локальный голос вернул пустой звук.")
-        return pack_speech(np.concatenate(chunks), voice.config.sample_rate)
-    from reference_voice import installation, generate
-    files = installation()
-    if files:
-        raw = generate(text, rate, files, cancel)
-        with wave.open(io.BytesIO(raw)) as wav:
-            return pack_speech(np.frombuffer(wav.readframes(wav.getnframes()), dtype="<i2"), wav.getframerate())
-    global _edge_retry_at
-    if time.monotonic() < _edge_retry_at:
-        return system_audio(text, rate, cancel)
-    try:
-        raw = asyncio.run(edge_audio(text, rate, cancel))
+            speech = decode_mp3(raw)
+            _edge_retry_at = 0.0
+            return speech
+        except InterruptedError:
+            raise
+        except Exception as exc:
+            if cancel.is_set():
+                raise InterruptedError from exc
+            if attempt or isinstance(exc, TimeoutError):
+                _edge_retry_at = time.monotonic() + 60
+                raise
+            if cancel.wait(0.2):
+                raise InterruptedError from exc
+
+
+def synthesize(text, rate, model_path, cancel: threading.Event, *, local_only=False):
+    if cancel.is_set():
+        raise InterruptedError
+    text = text.replace("\x00", " ").strip()
+    if not text:
+        raise ValueError("Нет текста для озвучки.")
+
+    choices = [
+        ("системный голос", lambda: system_audio(text, rate, cancel)),
+        ("eSpeak NG", lambda: bundled_audio(text, rate, cancel)),
+    ]
+    failed = []
+    if model_path:
+        choices.insert(0, ("Piper", lambda: piper_audio(text, rate, model_path, cancel)))
+    else:
+        from reference_voice import installation
+
+        try:
+            files = installation()
+        except OSError:
+            # При ошибке проверки установки не передаём текст в сеть.
+            failed.append("локальный голос")
+        else:
+            if files:
+                choices.insert(0, ("локальный голос", lambda: reference_audio(text, rate, files, cancel)))
+            elif not local_only:
+                edge = ("Edge TTS", lambda: online_audio(text, rate, cancel))
+                if time.monotonic() < _edge_retry_at:
+                    # Если оба резерва не сработают, пробуем сеть даже в период ожидания.
+                    choices.append(edge)
+                else:
+                    choices.insert(0, edge)
+
+    for name, generate in choices:
         if cancel.is_set():
             raise InterruptedError
-        return decode_mp3(raw)
-    except InterruptedError:
-        raise
-    except Exception:
+        try:
+            speech = generate()
+        except InterruptedError:
+            raise
+        except Exception as exc:
+            if cancel.is_set():
+                raise InterruptedError from exc
+            failed.append(name)
+            continue
         if cancel.is_set():
             raise InterruptedError
-        _edge_retry_at = time.monotonic() + 300
-        return system_audio(text, rate, cancel)
+        if failed:
+            speech.notice = f"Недоступен {failed[0]}. Для ответа используется {name}."
+        return speech
+    raise RuntimeError("Не удалось синтезировать речь. Проверены " + ", ".join(failed) + ".")
 
 
 class Player(QObject):
@@ -206,6 +350,10 @@ class Player(QObject):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.output = self.player = self.buffer = self.speech = None
+        self.watchdog = QTimer(self)
+        self.watchdog.setSingleShot(True)
+        self.watchdog.setInterval(10000)
+        self.watchdog.timeout.connect(self._stalled)
 
     def _init_device(self):
         self.output = QAudioOutput(self)
@@ -213,6 +361,7 @@ class Player(QObject):
         self.player.setAudioOutput(self.output)
         self.player.mediaStatusChanged.connect(self._status)
         self.player.playbackStateChanged.connect(self._playback)
+        self.player.positionChanged.connect(self._progress)
         self.player.errorOccurred.connect(self._error)
         self.buffer = self.speech = None
 
@@ -227,9 +376,14 @@ class Player(QObject):
         self.output.setVolume(volume / 100)
         self.buffer = QBuffer(self)
         self.buffer.setData(QByteArray(speech.wave))
-        self.buffer.open(QIODevice.OpenModeFlag.ReadOnly)
+        if not self.buffer.open(QIODevice.OpenModeFlag.ReadOnly):
+            self.stop()
+            self.failed.emit("Не удалось открыть аудиобуфер.")
+            return
+        self.watchdog.start()
         self.player.setSourceDevice(self.buffer, QUrl("voice.wav"))
-        self.player.play()
+        if self.speech is speech:
+            self.player.play()
 
     def level(self):
         if (
@@ -243,6 +397,7 @@ class Player(QObject):
         return float(self.speech.levels[index]) * self.output.volume()
 
     def stop(self):
+        self.watchdog.stop()
         self.speech = None
         if self.player is None:
             return
@@ -252,6 +407,15 @@ class Player(QObject):
             self.buffer.close()
             self.buffer.deleteLater()
             self.buffer = None
+
+    def _progress(self, position):
+        if self.speech:
+            self.watchdog.start()
+
+    def _stalled(self):
+        if self.speech:
+            self.stop()
+            self.failed.emit("Воспроизведение не отвечает. Проверь устройство вывода звука.")
 
     def _playback(self, state):
         if self.speech and state == QMediaPlayer.PlaybackState.PlayingState:

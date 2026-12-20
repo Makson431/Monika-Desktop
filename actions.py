@@ -16,19 +16,25 @@ from emotions import Emotion
 from file_editor import create_python_file
 from filesystem import file_path, parse_file_command, run_file_command
 from ide import open_pycharm
-from project_packages import prepare_project
+from project_packages import normalize_packages, prepare_project
 
 APP_REQUEST = re.compile(
     r"(найди приложение|открой(?: приложение)?|запусти(?: приложение)?|/приложение)\s+(.+)", re.I
 )
 CODE_REQUEST = re.compile(
-    r"^(?:/код|(?:напиши|создай|сгенерируй)\s+(?:мне\s+)?(?:код|(?:python[- ]|питон[- ])?скрипт))"
+    r"^(?:/код|(?:напиши|создай|сгенерируй)\s+(?:мне\s+)?"
+    r"(?:(?:python[- ]|питон[- ])?(?:код|скрипт|программу)))"
     r"(?=$|[\s:,.!])\s*[:,]?\s*(.*)$", re.I | re.S
 )
 PACKAGES_REQUEST = re.compile(
     r"^(?:/(?:пакеты|зависимости|packages)|(?:установи|скачай)\s+(?:нужные\s+)?"
     r"(?:пакеты|зависимости)(?:\s+для)?(?:\s+проекта)?)(?:\s+(.+))?$", re.I | re.S
 )
+NAMED_PACKAGES = re.compile(
+    r"^(?:/(?:пакет|package)|(?:установи|скачай)\s+(?:пакет|библиотек[уи]))"
+    r"(?:\s+(.+))?$", re.I
+)
+PACKAGE_HELP = 'Укажи имена пакетов и папку проекта. Например, /пакет requests pillow в "D:\\Проект"'
 
 
 def command_line(text):
@@ -37,7 +43,7 @@ def command_line(text):
 
 def is_file_request(text):
     line = command_line(text)
-    if CODE_REQUEST.fullmatch(line) or PACKAGES_REQUEST.fullmatch(line) or APP_REQUEST.fullmatch(line):
+    if any(rule.fullmatch(line) for rule in (CODE_REQUEST, PACKAGES_REQUEST, NAMED_PACKAGES, APP_REQUEST)):
         return True
     try:
         return parse_file_command(line) is not None
@@ -62,43 +68,61 @@ ALIASES = {
 }
 
 
-def run_command(user_text, cfg, memory, cancel=None, generating=None, progress=None):
+def open_code(path, token, progress, confirm, *, packages=(), edited=False):
+    details = []
+    if path.suffix.casefold() in {".py", ".pyw"}:
+        try:
+            environment = prepare_project(path, token, packages=packages, progress=progress,
+                                          always=False, confirm=confirm)
+            details.append(environment.describe())
+        except InterruptedError:
+            raise
+        except (OSError, ValueError) as exc:
+            details.append("Код сохранён. Установка зависимостей не завершена: " + str(exc))
+    if token.is_set():
+        raise InterruptedError
+    action = "Сохранила изменения" if edited else "Написала код"
+    try:
+        open_pycharm(path)
+        action += " и открыла файл в PyCharm"
+    except OSError as exc:
+        details.append("Не удалось открыть PyCharm: " + str(exc))
+    return Reply("\n\n".join([f"{action}:\n{path}", *details]), Emotion.HAPPY)
+
+
+def run_command(user_text, cfg, memory, cancel=None, generating=None, progress=None, confirm=None):
     # Единственная точка входа — точный пользовательский ввод. Ответ модели сюда не поступает.
     line = command_line(user_text)
     token = cancel if cancel is not None else threading.Event()
     if token.is_set():
         raise InterruptedError
+    named = NAMED_PACKAGES.fullmatch(line)
+    if named:
+        parts = re.split(r"\s+(?:в|для)(?:\s+проект[а]?)?\s+", named[1] or "", maxsplit=1, flags=re.I)
+        if len(parts) != 2 or not parts[0].strip(" ,") or not parts[1].strip():
+            return Reply(PACKAGE_HELP)
+        names = normalize_packages(re.split(r"[\s,]+", parts[0].strip(" ,")))
+        if not names:
+            return Reply("Эти модули входят в стандартную библиотеку Python.")
+        environment = prepare_project(file_path(parts[1]), token, packages=names,
+                                      progress=progress, confirm=confirm, scan=False)
+        return Reply(environment.describe())
     packages = PACKAGES_REQUEST.fullmatch(line)
     if packages:
         if not packages[1]:
             return Reply('Укажи папку проекта или Python-файл: Установи зависимости для проекта "D:\\Проект"')
-        environment = prepare_project(file_path(packages[1]), token, progress=progress)
-        return Reply(environment.describe(), Emotion.HAPPY)
+        environment = prepare_project(file_path(packages[1]), token, progress=progress, confirm=confirm)
+        return Reply(environment.describe())
     code = CODE_REQUEST.fullmatch(line)
     if code:
         task = code[1].strip()
         if not task:
             return Reply("Что должна делать программа? Например: «Напиши код для калькулятора».")
         created = create_python_file(task, token, generating)
-        details = []
-        try:
-            environment = prepare_project(created.path, token, packages=created.packages, progress=progress)
-            details.append(environment.describe())
-        except InterruptedError:
-            raise
-        except (OSError, ValueError) as exc:
-            details.append("Код сохранён. Установка зависимостей не завершена: " + str(exc))
-        try:
-            if token.is_set():
-                raise InterruptedError
-            open_pycharm(created.path)
-        except OSError as exc:
-            details.append("Не удалось открыть PyCharm: " + str(exc))
-            return Reply(f"Создала файл с кодом:\n{created.path}\n\n" + "\n\n".join(details))
-        return Reply(f"Написала код и открыла файл в PyCharm:\n{created.path}\n\n" + "\n\n".join(details), Emotion.HAPPY)
+        return open_code(created.path, token, progress, confirm, packages=created.packages)
     file_command = parse_file_command(line)
     if file_command is not None:
-        return run_file_command(file_command, token, generating, progress)
+        return run_file_command(file_command, token, generating, progress, confirm=confirm)
     note = re.fullmatch(
         r"(?:/заметка|создай заметку|запиши заметку)(?:\s*:\s*|\s+)(.+)",
         line,

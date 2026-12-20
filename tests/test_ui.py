@@ -150,7 +150,8 @@ class NativeInterface(unittest.TestCase):
 
         root = Path(self.tmp.name)
 
-        def setup(target, cancel, progress):
+        def setup(target, cancel, progress, confirm):
+            self.assertTrue(callable(confirm))
             self.assertEqual(target, root)
             self.assertFalse(cancel.is_set())
             progress("Устанавливаю pygame…")
@@ -164,6 +165,80 @@ class NativeInterface(unittest.TestCase):
             self.until(lambda: "Пакеты готовы: pygame" in self.ctl.panel.full)
         self.assertEqual(self.ctl.state, ONLINE)
         self.assertFalse(self.ctl.panel.notice.isVisible())
+
+    def test_package_dialog_decline_and_cancel_do_not_start_uv(self):
+        ctl = self.ctl
+        root = Path(self.tmp.name)
+        command = f'/пакет requests pillow в "{root}"'
+        with patch("project_packages.find_uv") as uv:
+            ctl.send(command)
+            self.until(lambda: ctl.package_dialog is not None)
+            summary = ctl.package_dialog.summary.toPlainText()
+            self.assertIn(str(root.resolve() / ".venv"), summary)
+            self.assertIn("pillow, requests", summary)
+            ctl.package_dialog.reject()
+            self.until(lambda: "Установка отменена" in ctl.panel.full)
+            self.assertFalse(ctl.busy)
+            ctl.send(command)
+            self.until(lambda: ctl.package_dialog is not None)
+            ctl.send("/время")
+            self.until(lambda: "Сейчас" in ctl.panel.full)
+            self.assertIsNone(ctl.package_dialog)
+            uv.assert_not_called()
+        self.assertFalse((root / ".venv").exists())
+
+    def test_package_install_starts_only_after_accept(self):
+        root = Path(self.tmp.name).resolve()
+        python = root / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+        python.parent.mkdir(parents=True)
+        python.touch()
+        with patch("project_packages._run") as run, patch("project_packages.DATA", root):
+            self.ctl.send(f'Установи пакет colorama в "{root}"')
+            self.until(lambda: self.ctl.package_dialog is not None)
+            run.assert_not_called()
+            self.ctl.package_dialog.accept()
+            self.until(lambda: not self.ctl.busy)
+            run.assert_called_once()
+            self.assertEqual(run.call_args.args[0][-1], "colorama")
+            self.assertIn("Пакеты готовы: colorama", self.ctl.panel.full)
+
+    def test_reviewed_python_edits_offer_dependencies_and_speak_locally(self):
+        ctl = self.ctl
+        ctl.cfg.tts = True
+        path = Path(self.tmp.name) / "main.py"
+        path.write_text("print(1)", encoding="utf-8")
+        with patch("main.QFileDialog.getOpenFileName", return_value=(str(path), "")), patch(
+            "main.QInputDialog.getMultiLineText", return_value=("примени Pillow", True)
+        ), patch("main.generate_file", return_value="from PIL import Image\n"), patch(
+            "main.review", return_value=True
+        ), patch("actions.open_pycharm") as ide, patch("main.synthesize") as speak, patch.object(
+            ctl.player, "play", side_effect=lambda *args: ctl._spoken()
+        ):
+            speak.return_value.notice = ""
+            ctl.edit_in_ide()
+            self.until(lambda: ctl.package_dialog is not None)
+            self.assertIn("pillow", ctl.package_dialog.summary.toPlainText())
+            ctl.package_dialog.reject()
+            self.until(lambda: not ctl.busy)
+            self.assertIn("Сохранила изменения", ctl.panel.full)
+            self.assertIn("Установка отменена", ctl.panel.full)
+            self.assertEqual(path.read_text("utf-8"), "from PIL import Image\n")
+            ide.assert_called_once()
+            self.assertTrue(speak.call_args.kwargs["local_only"])
+
+    def test_screen_replies_spoken_locally_only(self):
+        ctl = self.ctl
+        ctl.cfg.tts = True
+        with patch.object(ctl, "screen_image", return_value="fake"), patch(
+            "main.ask", return_value=Reply("Привет")
+        ), patch("main.synthesize") as speak, patch.object(ctl.player, "play") as play:
+            speak.return_value.notice = "Локальный голос"
+            ctl.set_watching(True)
+            ctl.observe(time.monotonic())
+            self.until(lambda: play.called)
+            self.assertTrue(speak.call_args.kwargs["local_only"])
+            self.assertEqual(ctl.panel.notice.text(), "Локальный голос")
+            self.assertFalse(ctl.memory.recent())
 
     def test_old_worker_cannot_overwrite_new_turn(self):
         started, release = threading.Event(), threading.Event()

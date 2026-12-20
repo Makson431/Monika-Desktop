@@ -112,6 +112,74 @@ class ProjectPackages(unittest.TestCase):
         run.assert_not_called()
         self.assertFalse((self.project / ".venv").exists())
 
+    def test_home_is_not_mistaken_for_every_nested_project(self):
+        (self.root / ".git").mkdir()
+        with patch.object(Path, "home", return_value=self.root):
+            self.assertEqual(project_root(self.script), self.project)
+
+    def test_subfolder_helpers_and_non_modules(self):
+        nested = self.project / "nested"
+        nested.mkdir()
+        (nested / "helper.py").touch()
+        (nested / "main.py").write_text("import helper, requests\n", encoding="utf-8")
+        (self.project / "requests.md").touch()
+        self.assertEqual(infer_packages(self.project, self.project, self.cancel), ("pygame", "requests"))
+
+    def test_cancel_during_confirmation_never_starts_uv(self):
+        def confirm(environment, packages, manifests):
+            self.cancel.set()
+            return True
+
+        with patch("project_packages.find_uv") as uv, self.assertRaises(InterruptedError):
+            prepare_project(self.script, self.cancel, confirm=confirm)
+        uv.assert_not_called()
+
+    def test_failed_package_is_not_saved_and_retry_keeps_original_pins(self):
+        self.python.parent.mkdir(parents=True)
+        self.python.touch()
+        path = self.project / MANAGED_REQUIREMENTS
+        original = b"# pinned\r\nrequests==2.32.5\r\n"
+        path.write_bytes(original)
+        with patch("project_packages.find_uv", return_value="uv-tool"), patch(
+            "project_packages._run", side_effect=PackageSetupError("Package not found")
+        ), self.assertRaises(PackageSetupError):
+            prepare_project(self.script, self.cancel, packages=("typoinname",))
+        self.assertEqual(path.read_bytes(), original)
+        with patch("project_packages.find_uv", return_value="uv-tool"), patch(
+            "project_packages._run", side_effect=self.runner
+        ):
+            prepare_project(self.script, self.cancel)
+        self.assertNotIn("typoinname", self.calls[0])
+        self.assertIn("pygame", self.calls[0])
+        self.assertIn("--only-binary", self.calls[0])
+        self.assertEqual(path.read_bytes(), original + b"pygame\n")
+
+    def test_named_install_does_not_scan_unrelated_scripts(self):
+        from actions import run_command
+        from unittest.mock import Mock
+
+        confirm = Mock(return_value=True)
+        with patch("project_packages.find_uv", return_value="uv-tool"), patch(
+            "project_packages._run", side_effect=self.runner
+        ):
+            reply = run_command(f'/пакет requests, PIL в "{self.project}"', None, None,
+                                cancel=self.cancel, confirm=confirm)
+        confirm.assert_called_once_with(self.project / ".venv", ("pillow", "requests"), ())
+        self.assertIn("pillow, requests", reply.text)
+        self.assertNotIn("pygame", self.calls[-1])
+        self.assertEqual(self.calls[-1][-2:], ["pillow", "requests"])
+
+    def test_invalid_or_missing_package_does_not_invoke_installer(self):
+        from actions import run_command
+
+        with patch("project_packages.find_uv") as uv:
+            for name in ("--index-url", "fake.whl", "abc.", "https://example.com/evil.zip", "x;calc"):
+                with self.subTest(name=name), self.assertRaises(ValueError):
+                    run_command(f'/пакет {name} в "{self.project}"', None, None)
+            self.assertIn("Укажи", run_command("Установи пакет requests", None, None).text)
+            self.assertIn("стандартную", run_command(f'Скачай пакет os в "{self.project}"', None, None).text)
+        uv.assert_not_called()
+
     def test_installer_failure_is_reported_and_source_file_remains(self):
         with patch("project_packages.find_uv", return_value="uv-tool"), patch(
             "project_packages._run", side_effect=PackageSetupError("Package not found")

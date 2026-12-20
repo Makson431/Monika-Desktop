@@ -156,7 +156,8 @@ class FilesAndCode(unittest.TestCase):
         open_ide.assert_called_once_with(created)
         request = json.loads(self.requests[0]["messages"][1]["content"])
         self.assertEqual(request["request"], "для калькулятора")
-        self.project_setup.assert_called_once_with(created, self.cancel, packages=(), progress=None)
+        self.project_setup.assert_called_once_with(created, self.cancel, packages=(), progress=None,
+                                                   confirm=None, always=False)
 
     def test_generated_filename_cannot_escape_output_folder(self):
         with self.ollama({"filename": "../../CON.py", "content": "print('test')\n"}), patch(
@@ -249,7 +250,8 @@ class FilesAndCode(unittest.TestCase):
         ), patch("actions.open_pycharm"):
             self.command("Напиши код игры на pygame")
         self.project_setup.assert_called_once_with(
-            self.output / "game.py", self.cancel, packages=("pygame",), progress=None
+            self.output / "game.py", self.cancel, packages=("pygame",), progress=None,
+            confirm=None, always=False
         )
 
     def test_failed_package_install_keeps_code_and_reports_failure(self):
@@ -265,7 +267,7 @@ class FilesAndCode(unittest.TestCase):
 
     def test_existing_project_package_command_is_handled_locally(self):
         reply = self.command(f'Установи зависимости для проекта "{self.root}"')
-        self.project_setup.assert_called_once_with(self.root, self.cancel, progress=None)
+        self.project_setup.assert_called_once_with(self.root, self.cancel, progress=None, confirm=None)
         self.assertIn("Окружение проекта готово", reply.text)
         self.assertTrue(is_file_request(f'/пакеты "{self.root}"'))
 

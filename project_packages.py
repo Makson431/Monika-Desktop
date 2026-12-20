@@ -5,6 +5,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import tomllib
@@ -44,8 +45,11 @@ class ProjectEnvironment:
     python: Path | None
     packages: tuple[str, ...] = ()
     log: Path | None = None
+    declined: bool = False
 
     def describe(self):
+        if self.declined:
+            return "Установка отменена. Окружение и зависимости не менялись."
         if self.python is None:
             return "Сторонние пакеты не требуются."
         packages = "\nПакеты готовы: " + ", ".join(self.packages) if self.packages else ""
@@ -60,7 +64,9 @@ def check_cancelled(cancel):
 def normalize_packages(packages):
     result = {}
     for name in packages:
-        if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}", name):
+        if (not isinstance(name, str)
+                or not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9._-]{0,98}[A-Za-z0-9])?", name)
+                or name.lower().endswith((".whl", ".zip", ".tar.gz", ".txt"))):
             raise ValueError("Укажи обычное имя пакета PyPI, например pygame или pillow.")
         if name.casefold() in STDLIB:
             continue
@@ -75,18 +81,19 @@ def project_root(target):
         return target
     if not target.is_file():
         raise FileNotFoundError(str(target))
+    boundaries = {Path.home().resolve(), Path(tempfile.gettempdir()).resolve()}
     for folder in (target.parent, *target.parent.parents):
+        if folder in boundaries or folder.parent == folder:
+            break
         if any((folder / name).exists() for name in
                ("pyproject.toml", "requirements.txt", MANAGED_REQUIREMENTS, ".venv", ".git")):
             return folder
-        if folder == Path.home() or folder.parent == folder:
-            break
     return target.parent
 
 
 def _python_files(target, cancel):
     if target.is_file():
-        if target.suffix.casefold() == ".py":
+        if target.suffix.casefold() in {".py", ".pyw"}:
             yield target
         return
     for folder, directories, files in os.walk(target, followlinks=False):
@@ -103,7 +110,7 @@ def _python_files(target, cancel):
                 continue
         directories[:] = visible
         for name in files:
-            if name.endswith(".py"):
+            if name.lower().endswith((".py", ".pyw")) and not (Path(folder) / name).is_symlink():
                 yield Path(folder) / name
 
 
@@ -111,7 +118,8 @@ def infer_packages(target, root, cancel):
     local = set()
     for folder in {root, root / "src", target.parent if target.is_file() else target}:
         if folder.is_dir():
-            local.update(item.stem if item.is_file() else item.name for item in folder.iterdir())
+            local.update(item.stem if item.is_file() else item.name for item in folder.iterdir()
+                         if item.is_dir() or item.suffix in (".py", ".pyi", ".pyd"))
     imports = set()
     for path in _python_files(target, cancel):
         check_cancelled(cancel)
@@ -119,15 +127,21 @@ def infer_packages(target, root, cancel):
             tree = ast.parse(path.read_text(encoding="utf-8-sig"), filename=str(path))
         except (OSError, UnicodeError, SyntaxError):
             continue
+        file_imports = set()
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
-                imports.update(alias.name for alias in node.names)
+                file_imports.update(alias.name for alias in node.names)
             elif isinstance(node, ast.ImportFrom) and not node.level and node.module:
-                imports.update(f"{node.module}.{alias.name}" for alias in node.names)
+                file_imports.update(f"{node.module}.{alias.name}" for alias in node.names)
+        for name in file_imports:
+            top = name.split(".")[0]
+            if (path.parent / (top + ".py")).is_file() or (path.parent / top).is_dir():
+                continue
+            imports.add(name)
     packages = []
     for name in imports:
         top = name.split(".")[0]
-        if top.casefold() in STDLIB or top in local:
+        if top.casefold() in STDLIB or top in local or top.startswith("_"):
             continue
         parts = name.casefold().split(".")
         package = next((ALIASES[".".join(parts[:length])]
@@ -154,8 +168,10 @@ def find_uv():
 
 def _start_process(arguments, cwd, output):
     environment = os.environ.copy()
-    environment.pop("PYTHONHOME", None)
-    environment.pop("PYTHONPATH", None)
+    # Не наследуем перенаправление установки из терминала, запустившего Монику.
+    for key in ("PYTHONHOME", "PYTHONPATH", "VIRTUAL_ENV", "UV_PROJECT_ENVIRONMENT",
+                "UV_TARGET", "UV_PREFIX", "UV_SYSTEM_PYTHON", "UV_VENV_CLEAR", "UV_PYTHON"):
+        environment.pop(key, None)
     environment.update(UV_NO_PROGRESS="1", NO_COLOR="1", PYTHONUTF8="1")
     flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
     kernel = None
@@ -246,36 +262,54 @@ def _remember_packages(root, packages):
     if not packages:
         return
     path = root / MANAGED_REQUIREMENTS
-    previous = path.read_text("utf-8-sig") if path.exists() else ""
+    original = path.read_bytes() if path.exists() else b""
+    previous = original.decode("utf-8-sig")
     known = {re.sub(r"[-_.]+", "-", match[1]).casefold()
              for line in previous.splitlines()
              if (match := re.match(r"\s*([A-Za-z0-9][A-Za-z0-9._-]*)", line))}
     additions = [name for name in packages if re.sub(r"[-_.]+", "-", name).casefold() not in known]
     if additions:
-        with path.open("a", encoding="utf-8", newline="\n") as stream:
-            if previous and not previous.endswith("\n"):
-                stream.write("\n")
-            stream.write("".join(name + "\n" for name in additions))
+        stream = tempfile.NamedTemporaryFile(dir=root, delete=False)
+        tmp = Path(stream.name)
+        try:
+            with stream:
+                stream.write(original)
+                if original and not original.endswith(b"\n"):
+                    stream.write(b"\n")
+                stream.write("".join(name + "\n" for name in additions).encode("utf-8"))
+            tmp.replace(path)
+        finally:
+            tmp.unlink(missing_ok=True)
 
 
-def prepare_project(target, cancel, packages=(), progress=None, always=True):
+def prepare_project(target, cancel, packages=(), progress=None, always=True, *, confirm=None, scan=True):
     check_cancelled(cancel)
     target = Path(target).expanduser().resolve()
     root = project_root(target)
-    inferred = infer_packages(target, root, cancel)
+    inferred = infer_packages(target, root, cancel) if scan else ()
     packages = normalize_packages([*packages, *inferred])
     manifests = _manifests(root)
     if not always and not packages and not manifests:
         return ProjectEnvironment(root, None)
+    environment = root / ".venv"
+    if environment.is_symlink() or environment.resolve() != environment:
+        raise PackageSetupError("Папка .venv ссылается на другое расположение. Проверь путь проекта.")
+    if any(path.resolve().parent != root or path.is_symlink() for path in manifests):
+        raise PackageSetupError("Файл зависимостей должен находиться в самом проекте.")
+    check_cancelled(cancel)
+    if confirm is not None and not confirm(environment, packages, tuple(manifests)):
+        check_cancelled(cancel)
+        return ProjectEnvironment(root, None, declined=True)
+    check_cancelled(cancel)
     uv = find_uv()
     log_dir = DATA / "package-logs"
     log_dir.mkdir(parents=True, exist_ok=True)
     log = log_dir / (uuid.uuid4().hex + ".log")
-    python = root / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    python = environment / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
     if not python.is_file():
         if progress:
             progress("Готовлю окружение Python для проекта…")
-        arguments = [uv, "venv", str(root / ".venv"), "--seed"]
+        arguments = [uv, "venv", str(environment), "--no-config"]
         pyproject = root / "pyproject.toml"
         declared = (tomllib.loads(pyproject.read_text("utf-8-sig")).get("project", {}).get("requires-python")
                     if pyproject.is_file() else None)
@@ -285,13 +319,15 @@ def prepare_project(target, cancel, packages=(), progress=None, always=True):
         if not python.is_file():
             raise PackageSetupError("Не удалось создать Python для проекта. Журнал: " + str(log))
     check_cancelled(cancel)
-    _remember_packages(root, packages)
-    manifests = _manifests(root)
-    if manifests:
+    if packages or manifests:
         if progress:
             progress("Устанавливаю пакеты проекта" + (": " + ", ".join(packages) if packages else "…"))
-        arguments = [uv, "pip", "install", "--python", str(python)]
+        arguments = [uv, "pip", "install", "--python", str(python),
+                     "--no-config", "--no-sources", "--only-binary", ":all:", "--strict"]
         for manifest in manifests:
             arguments.extend(["--requirement", str(manifest)])
+        arguments.extend(packages)
         _run(arguments, root, cancel, log)
+        check_cancelled(cancel)
+        _remember_packages(root, packages)
     return ProjectEnvironment(root, python, packages, log if log.exists() else None)

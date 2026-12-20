@@ -35,7 +35,9 @@ HELP = """Работаю с файлами на всех доступных ди
 Без указания папки поиск идёт по всем локальным дискам.
 Напиши код для калькулятора — создам новый .py на диске со свободным местом и открою PyCharm."""
 
-HELP += '\nПакеты для нового кода установлю сама. Для существующего проекта:\nУстанови зависимости для проекта "D:\\Проект"'
+HELP += ('\nПеред установкой пакетов покажу список для подтверждения.'
+         '\nУстанови зависимости для проекта "D:\\Проект"'
+         '\n/пакет requests pillow в "D:\\Проект"')
 
 
 if os.name != "nt":
@@ -173,7 +175,7 @@ def _search(command, cancel):
     return Reply("Найденные файлы:\n" + "\n".join(found)[:10000] if found else "Файлы не найдены.")
 
 
-def run_file_command(command, cancel, generating=None, progress=None):
+def run_file_command(command, cancel, generating=None, progress=None, *, confirm=None):
     check_cancelled(cancel)
     operation = command.operation
     if operation == "help":
@@ -224,10 +226,10 @@ def run_file_command(command, cancel, generating=None, progress=None):
         check_cancelled(cancel)
         doc.save(content)
         details = ""
-        if path.suffix.casefold() == ".py":
+        if path.suffix.casefold() in {".py", ".pyw"}:
             try:
-                environment = prepare_project(path, cancel, progress=progress, always=False)
-                if environment.python is not None:
+                environment = prepare_project(path, cancel, progress=progress, always=False, confirm=confirm)
+                if environment.python is not None or environment.declined:
                     details = "\n\n" + environment.describe()
             except InterruptedError:
                 raise

@@ -53,6 +53,34 @@ class Window(QDialog):
         super().mousePressEvent(event)
 
 
+class PackageDialog(Window):
+    def __init__(self, parent, environment, packages, manifests):
+        super().__init__("Установка пакетов Python", parent)
+        self.resize(510, 365)
+        details = ["Окружение проекта", str(environment)]
+        if packages:
+            details += ["", "Пакеты", ", ".join(packages)]
+        if manifests:
+            details += ["", "Также будут учтены зависимости из файлов"]
+            details.extend(str(path) for path in manifests)
+        self.summary = QTextEdit()
+        self.summary.setReadOnly(True)
+        self.summary.setPlainText("\n".join(details))
+        self.page.addWidget(self.summary)
+        info = QLabel("Проверь имена пакетов и файлы проекта. uv может скачать Python "
+                      "и дополнительные зависимости. Устанавливай только из доверенных источников.")
+        info.setWordWrap(True)
+        self.page.addWidget(info)
+        buttons = QDialogButtonBox()
+        skip = buttons.addButton("Пропустить", QDialogButtonBox.ButtonRole.RejectRole)
+        install = buttons.addButton("Установить", QDialogButtonBox.ButtonRole.AcceptRole)
+        install.setAutoDefault(False)
+        install.clicked.connect(self.accept)
+        skip.setDefault(True)
+        skip.clicked.connect(self.reject)
+        self.page.addWidget(buttons)
+
+
 class Preferences(Window):
     def __init__(self, cfg, parent, tab=0):
         super().__init__("Настройки", parent)

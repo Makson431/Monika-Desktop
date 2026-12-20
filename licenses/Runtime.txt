@@ -5,7 +5,9 @@ Qt и PySide6 — https://download.qt.io/archive/qt/6.10/6.10.3/ и https://code
 FFmpeg — https://ffmpeg.org/download.html
 PyAV — https://github.com/PyAV-Org/PyAV
 Piper — https://github.com/OHF-Voice/piper1-gpl и https://pypi.org/project/piper-tts/1.4.2/#files
-eSpeak NG — https://github.com/espeak-ng/espeak-ng
+eSpeak NG — https://github.com/espeak-ng/espeak-ng/tree/1.52.0 (GPL-3.txt)
+espeakng-loader — https://github.com/thewh1teagle/espeakng-loader (espeakng-loader-MIT.txt)
+Pyflakes — https://github.com/PyCQA/pyflakes
 CTranslate2 — https://github.com/OpenNMT/CTranslate2
 ONNX Runtime — https://github.com/microsoft/onnxruntime
 Faster-Whisper — https://github.com/SYSTRAN/faster-whisper
