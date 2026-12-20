@@ -240,6 +240,74 @@ class NativeInterface(unittest.TestCase):
             self.assertEqual(ctl.panel.notice.text(), "Локальный голос")
             self.assertFalse(ctl.memory.recent())
 
+    def test_conversational_followup_fills_only_missing_path(self):
+        ctl = self.ctl
+        root = Path(self.tmp.name).resolve()
+        ctl.set_watching(True)
+        with patch.object(ctl, "screen_image", side_effect=AssertionError("Без снимка")), patch(
+            "main.ask", side_effect=AssertionError("Проект выбран в диалоге")
+        ), patch("conversation.classify", side_effect=AssertionError("Уточнение локальное")):
+            ctl.send("Поставь, пожалуйста, Pillow в мой проект")
+            self.until(lambda: ctl.pending is not None)
+            self.assertIn("папку проекта", ctl.panel.full)
+            ctl.send(str(root))
+            self.until(lambda: ctl.package_dialog is not None)
+            self.assertIn("Pillow", ctl.package_dialog.summary.toPlainText())
+            ctl.package_dialog.reject()
+            self.until(lambda: not ctl.busy)
+            self.assertFalse(ctl.pending)
+            self.assertIn("отменена", ctl.panel.full)
+
+    def test_expired_and_superseded_confirmations_are_not_applied(self):
+        ctl = self.ctl
+        path = Path(self.tmp.name) / "data.txt"
+        path.write_text("data", encoding="utf-8")
+        with patch("conversation.classify", return_value=None), patch("main.ask", return_value=Reply("Хорошо.")):
+            for expire in (True, False):
+                ctl.send(f'Удали файл "{path}"')
+                self.until(lambda: ctl.pending is not None and not ctl.busy)
+                if expire:
+                    ctl.context_until = 0
+                else:
+                    ctl.send("Сколько сейчас времени?")
+                    self.until(lambda: "Сейчас" in ctl.panel.full)
+                ctl.send("да")
+                self.until(lambda: not ctl.busy)
+                self.assertTrue(path.exists())
+
+    def test_semantic_action_from_whisper_uses_same_dispatch_without_capture(self):
+        from intents import Intent
+
+        ctl = self.ctl
+        ctl.set_watching(True)
+        with patch("conversation.classify", return_value=Intent("calc")) as classify, patch(
+            "actions.open_calculator"
+        ) as calculator, patch.object(ctl, "screen_image") as capture:
+            ctl._event(ctl.generation, "whisper", ("Моника, пора посчитать расходы.", time.monotonic(), 1.5))
+            self.until(lambda: "Открыла калькулятор" in ctl.panel.full)
+            calculator.assert_called_once()
+            capture.assert_not_called()
+            classify.assert_called_once()
+
+    def test_voice_followup_needs_permission_and_cannot_approve_file_changes(self):
+        from intents import Intent, Pending
+        from interface import LISTEN
+
+        ctl = self.ctl
+        ctl.voice_turn = True
+        ctl.pending = Pending(Intent("packages", "pillow"), "path")
+        ctl._spoken()
+        self.assertFalse(ctl.wake_deadline)
+        ctl.cfg.wake_enabled = True
+        ctl.pending = Pending(Intent("delete", path="file"), "confirm")
+        ctl._spoken()
+        self.assertFalse(ctl.wake_deadline)
+        ctl.pending = Pending(Intent("note"), "subject")
+        ctl._spoken()
+        self.assertEqual(ctl.state, LISTEN)
+        self.assertGreater(ctl.wake_deadline, time.monotonic())
+        ctl.cfg.wake_enabled = False
+
     def test_old_worker_cannot_overwrite_new_turn(self):
         started, release = threading.Event(), threading.Event()
 

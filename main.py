@@ -14,6 +14,7 @@ from file_editor import Document, generate_file, review, validate_python
 from animation import Animator, Artwork
 from brain import ConnectionLost, ask
 from character import Character
+from conversation import Result, respond
 from dialogs import Journal, PackageDialog, Preferences
 from emotions import Emotion, NAMES
 from interface import (
@@ -64,6 +65,10 @@ class Assistant(QObject):
         self.mic_permission_pending = False
         self.screen_job = False
         self.private_reply = False
+        self.pending = None
+        self.resource = ""
+        self.context_until = 0
+        self.voice_turn = False
         self.package_dialog = None
         self.next_screen = 0
         self.anchor = None
@@ -131,6 +136,8 @@ class Assistant(QObject):
 
     def _panel_hidden(self):
         self.pet.chat_visible = False
+        self.pending = None
+        self.resource = ""
         self.set_watching(False)
 
     def status(self, value):
@@ -145,6 +152,8 @@ class Assistant(QObject):
 
     def interrupt(self):
         self.cancel.set()
+        self.pending = None
+        self.resource = ""
         if self.package_dialog is not None:
             self.package_dialog.reject()
         self.cancel = threading.Event()
@@ -192,6 +201,9 @@ class Assistant(QObject):
             return
         if not text:
             return
+        pending, resource = None, ""
+        if time.monotonic() < self.context_until:
+            pending, resource = self.pending, self.resource
         self.interrupt()
         self.open_chat()
         self.panel.question = text
@@ -200,17 +212,26 @@ class Assistant(QObject):
         self.layout_panel()
         self.panel.notice_text("")
         self.question = text
+        self.voice_turn = voice
         self.reply = None
         self.busy = True
         self.status(PROCESS)
         cfg, memory = self.cfg, self.memory
         job, token = self.generation, self.cancel
 
+        self.next_screen = time.monotonic() + 60
+        self.workers.submit("brain", job, token, lambda: respond(
+            text, cfg, memory, token,
+            generating=lambda: self.workers.event.emit(job, "generating", None),
+            pending=pending, resource=resource, **self._package_options(job, token),
+        ))
+
+    def _chat(self, job):
+        # Захватываем экран только для разговора и только в потоке Qt.
+        text, memory, token = self.question, self.memory, self.cancel
         picture = None
         portal = False
-        from actions import is_file_request
-        self.private_reply = is_file_request(text)
-        if self.panel.watching and not text.startswith("/") and not self.private_reply:
+        if self.panel.watching and not text.startswith("/"):
             try:
                 portal = uses_portal()
                 if not portal:
@@ -221,17 +242,8 @@ class Assistant(QObject):
                 self.panel.notice_text(str(exc))
                 return
         self.screen_job = portal or bool(picture)
-        self.next_screen = time.monotonic() + 60
 
         def generate():
-            from actions import run_command
-            local = run_command(
-                text, cfg, memory, cancel=token,
-                generating=lambda: self.workers.event.emit(job, "generating", None),
-                **self._package_options(job, token),
-            )
-            if local is not None:
-                return local
             frame = capture_wayland(token) if portal else picture
             return ask(
                 text,
@@ -254,6 +266,14 @@ class Assistant(QObject):
         elif kind == "confirm_packages":
             self._confirm_packages(*result)
         elif kind == "brain":
+            if result is None:
+                self._chat(job)
+                return
+            if isinstance(result, Result):
+                self.private_reply = result.private
+                self.pending, self.resource = result.pending, result.resource
+                self.context_until = time.monotonic() + 120
+                result = result.reply
             self.reply = result
             self.pet.set_mood(result.emotion)
             self.pet.moves.seated = result.pose == "sit"
@@ -349,6 +369,11 @@ class Assistant(QObject):
     def _spoken(self):
         self.busy = self.screen_job = self.private_reply = False
         self.status(ONLINE)
+        if (self.pending and self.pending.field != "confirm" and self.voice_turn and self.cfg.wake_enabled
+                and not self.mic_fault and self.panel.isVisible()):
+            self.wake_since = time.monotonic()
+            self.wake_deadline = self.wake_since + 8
+            self.status(LISTEN)
         if self.reply:
             if self.reply.animation != "IDLE":
                 self.pet.moves.demonstrate(State(self.reply.animation))
@@ -453,6 +478,7 @@ class Assistant(QObject):
 
     def observe(self, now):
         if (not self.panel.watching or now < self.next_screen or self.busy
+            or (self.pending and now < self.context_until)
             or self.menu_open or self.app.activeModalWidget() or self.decoding
             or self.wake_deadline or self.panel.entry.text().strip()):
             return

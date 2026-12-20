@@ -90,6 +90,11 @@ def open_code(path, token, progress, confirm, *, packages=(), edited=False):
     return Reply("\n\n".join([f"{action}:\n{path}", *details]), Emotion.HAPPY)
 
 
+def save_note(memory, text):
+    memory.note(text.strip())
+    return Reply("Записала. Заметка доступна в разделе «История и заметки».", Emotion.HAPPY)
+
+
 def run_command(user_text, cfg, memory, cancel=None, generating=None, progress=None, confirm=None):
     # Единственная точка входа — точный пользовательский ввод. Ответ модели сюда не поступает.
     line = command_line(user_text)
@@ -129,10 +134,7 @@ def run_command(user_text, cfg, memory, cancel=None, generating=None, progress=N
         re.IGNORECASE | re.DOTALL,
     )
     if note:
-        memory.note(note[1].strip())
-        return Reply(
-            "Записала. Заметка доступна в разделе «История и заметки».", Emotion.HAPPY
-        )
+        return save_note(memory, note[1])
     pad = re.fullmatch(r"(?:/блокнот|открой блокнот)(?:\s+и\s+напиши(?:\s+в нём)?)?\s*[: ]\s*(.+)", line, re.I | re.S)
     if pad and not pad[1].startswith(("&", "|")):
         with tempfile.NamedTemporaryFile(prefix="Monika-", suffix=".txt", delete=False,
@@ -141,8 +143,7 @@ def run_command(user_text, cfg, memory, cancel=None, generating=None, progress=N
         open_editor(draft.name)
         return Reply("Открыла Блокнот с текстом. Сохрани черновик в нужную папку.")
     if line.casefold() in {"/проводник", "открой проводник"}:
-        open_default(Path.home())
-        return Reply("Открыла домашнюю папку.")
+        return builtin("explorer", cfg)
     if line.casefold() in {"/pycharm", "открой pycharm", "открой пайчарм"}:
         return application("pycharm", cancel=token, progress=progress)
     command = ALIASES.get(line.casefold().rstrip(" .!?"))
@@ -153,7 +154,14 @@ def run_command(user_text, cfg, memory, cancel=None, generating=None, progress=N
                                cancel=token, progress=progress)
     if not command:
         return None
+    return builtin(command, cfg)
+
+
+def builtin(command, cfg):
     now = dt.datetime.now()
+    if command == "explorer":
+        open_default(Path.home())
+        return Reply("Открыла домашнюю папку.")
     if command == "time":
         return Reply(now.strftime("Сейчас %H:%M."))
     if command == "date":
@@ -176,6 +184,8 @@ def run_command(user_text, cfg, memory, cancel=None, generating=None, progress=N
         return Reply("Открыла выбранную музыку в проигрывателе.")
     if command == "calc":
         open_calculator()
-    else:
+    elif command == "notepad":
         open_editor()
+    else:
+        raise ValueError("Неизвестное действие.")
     return Reply("Открыла калькулятор." if command == "calc" else "Открыла Блокнот.")

@@ -32,7 +32,6 @@ from PySide6.QtWidgets import (
     QGraphicsDropShadowEffect,
     QHBoxLayout,
     QLabel,
-    QLineEdit,
     QLayout,
     QPushButton,
     QStackedWidget,
@@ -320,7 +319,7 @@ class ReplyPanel(QWidget):
         self.entry.setFixedHeight(32)
         self.entry.textChanged.connect(self.contentChanged)
         self.entry.setObjectName("message")
-        self.entry.setPlaceholderText("Написать Монике…")
+        self.entry.setPlaceholderText("Спроси или скажи, что сделать…")
         self.entry.setAccessibleName("Сообщение Монике")
         self.question = ""
         self.watching = False
