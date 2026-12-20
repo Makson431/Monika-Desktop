@@ -316,7 +316,7 @@ class NativeInterface(unittest.TestCase):
             release.wait(2)
             return Reply("Устаревший ответ")
 
-        with patch("main.ask", side_effect=wait):
+        with patch("conversation.classify", return_value=None), patch("main.ask", side_effect=wait):
             self.ctl.send("Запрос")
             self.until(started.is_set)
             self.ctl.send("Который час?")
