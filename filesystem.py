@@ -37,7 +37,7 @@ HELP = """Можешь описать задачу своими словами. 
 
 HELP += ('\nПеред установкой пакетов покажу список для подтверждения.'
          '\nУстанови зависимости для проекта "D:\\Проект"'
-         '\n/пакет requests pillow в "D:\\Проект"')
+         '\nУстанови пакеты requests pillow в "D:\\Проект"')
 
 
 if os.name != "nt":
@@ -79,7 +79,7 @@ def unquote(value):
 def file_path(value):
     value = unquote(value)
     if not value:
-        raise ValueError("Укажи путь к файлу или папке. Примеры: /файлы")
+        raise ValueError("Укажи путь к файлу или папке. Напиши «Команды для файлов».")
     if sys.platform.startswith("linux") and value.startswith("file:"):
         uri = urlsplit(value)
         if uri.netloc not in ("", "localhost") or not uri.path.startswith("/") or uri.query or uri.fragment:
@@ -93,7 +93,7 @@ def split_content(value, required=True):
     if value.startswith(('"', "«")):
         end = value.find('"' if value[0] == '"' else "»", 1)
         if end < 0:
-            raise ValueError("Закрой кавычки в пути. Примеры: /файлы")
+            raise ValueError("Закрой кавычки в пути. Напиши «Команды для файлов».")
         path, rest = value[:end + 1], value[end + 1:].lstrip(" \t")
         if rest.startswith(":"):
             return unquote(path), rest[1:].removeprefix(" ")
@@ -129,11 +129,11 @@ def parse_file_command(line):
             continue
         value = (match[1] or "").strip()
         if not value:
-            raise ValueError("Укажи путь или имя файла. Примеры команд: /файлы")
+            raise ValueError("Укажи путь или имя файла. Напиши «Команды для файлов».")
         if operation in {"create", "write", "append", "edit"}:
             path, content = split_content(value, required=operation != "create")
             if not path:
-                raise ValueError("Укажи путь к файлу. Примеры команд: /файлы")
+                raise ValueError("Укажи путь к файлу. Напиши «Команды для файлов».")
             if operation == "edit" and not content.strip():
                 raise ValueError("Опиши, что изменить в файле после двоеточия.")
             return FileCommand(operation, path, content=content)

@@ -34,7 +34,7 @@ NAMED_PACKAGES = re.compile(
     r"^(?:/(?:пакет|package)|(?:установи|скачай)\s+(?:пакет|библиотек[уи]))"
     r"(?:\s+(.+))?$", re.I
 )
-PACKAGE_HELP = 'Укажи имена пакетов и папку проекта. Например, /пакет requests pillow в "D:\\Проект"'
+PACKAGE_HELP = 'Укажи имена пакетов и папку проекта. Например, установи пакеты requests pillow в "D:\\Проект"'
 
 
 def command_line(text):

@@ -21,6 +21,7 @@ from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer, QMediaDevices
 
 from jobs import cancellable
 from settings import EDGE_VOICE
+from voice_pack import voice_directory
 
 
 @dataclass
@@ -92,41 +93,9 @@ async def edge_audio(text, rate, cancel):
     return await cancellable(asyncio.wait_for(collect(), timeout=timeout), cancel)
 
 
-def windows_audio(text, rate, cancel):
-    import pythoncom
-    from win32com.client import Dispatch
-
-    pythoncom.CoInitialize()
-    try:
-        voice = Dispatch("SAPI.SpVoice")
-        voices = voice.GetVoices("Language=419")
-        if not voices.Count:
-            raise OSError("В Windows отсутствует русский голос SAPI.")
-        voice.Voice = voices.Item(0)
-        stream = Dispatch("SAPI.SpMemoryStream")
-        fmt = Dispatch("SAPI.SpAudioFormat")
-        fmt.Type = 22  # SAFT22kHz16BitMono
-        stream.Format = fmt
-        voice.AudioOutputStream = stream
-        voice.Rate = round(rate / 10)
-        deadline = time.monotonic() + 15 + len(text) / 80
-        voice.Speak(text, 17)  # asynchronous, literal text
-        while not voice.WaitUntilDone(80):
-            if cancel.is_set():
-                voice.Speak("", 3)
-                raise InterruptedError
-            if time.monotonic() > deadline:
-                voice.Speak("", 3)
-                raise TimeoutError("Системный голос Windows не ответил.")
-        pcm = np.frombuffer(bytes(stream.GetData()), dtype="<i2")
-        return pack_speech(pcm, 22050)
-    finally:
-        pythoncom.CoUninitialize()
-
-
 def system_audio(text, rate, cancel):
     if os.name == "nt":
-        return windows_audio(text, rate, cancel)
+        raise OSError("Запасной русский голос доступен через eSpeak NG.")
     with tempfile.TemporaryDirectory(prefix="monika-speech-") as folder:
         source = Path(folder) / "reply.txt"
         source.write_text(text, encoding="utf-8")
@@ -296,31 +265,33 @@ def synthesize(text, rate, model_path, cancel: threading.Event, *, local_only=Fa
     if not text:
         raise ValueError("Нет текста для озвучки.")
 
-    choices = [
-        ("системный голос", lambda: system_audio(text, rate, cancel)),
-        ("eSpeak NG", lambda: bundled_audio(text, rate, cancel)),
-    ]
+    from portable_voice import load_voice
+    from reference_voice import installation
+
+    choices = []
     failed = []
     if model_path:
-        choices.insert(0, ("Piper", lambda: piper_audio(text, rate, model_path, cancel)))
-    else:
-        from reference_voice import installation
-
-        try:
-            files = installation()
-        except OSError:
-            # При ошибке проверки установки не передаём текст в сеть.
-            failed.append("локальный голос")
-        else:
-            if files:
-                choices.insert(0, ("локальный голос", lambda: reference_audio(text, rate, files, cancel)))
-            elif not local_only:
-                edge = ("Edge TTS", lambda: online_audio(text, rate, cancel))
-                if time.monotonic() < _edge_retry_at:
-                    # Если оба резерва не сработают, пробуем сеть даже в период ожидания.
-                    choices.append(edge)
-                else:
-                    choices.insert(0, edge)
+        choices.append(("Piper", lambda: piper_audio(text, rate, model_path, cancel)))
+    directory = voice_directory(cancel) if not model_path else None
+    if directory:
+        choices.append(("Моника", lambda: pack_speech(load_voice(directory).speak(text, rate, cancel), 24000)))
+    try:
+        files = installation() if not directory and not model_path else None
+    except OSError:
+        failed.append("локальный голос")
+        files = None
+    if files:
+        choices.append(("локальный голос", lambda: reference_audio(text, rate, files, cancel)))
+    offline = bool(choices or local_only or failed)
+    edge = ("Edge TTS", lambda: online_audio(text, rate, cancel))
+    retry_later = time.monotonic() < _edge_retry_at
+    if not offline and not retry_later:
+        choices.append(edge)
+    if os.name != "nt":
+        choices.append(("системный голос", lambda: system_audio(text, rate, cancel)))
+    choices.append(("eSpeak NG", lambda: bundled_audio(text, rate, cancel)))
+    if not offline and retry_later:
+        choices.append(edge)
 
     for name, generate in choices:
         if cancel.is_set():
@@ -336,6 +307,8 @@ def synthesize(text, rate, model_path, cancel: threading.Event, *, local_only=Fa
             continue
         if cancel.is_set():
             raise InterruptedError
+        if not failed and name == "eSpeak NG":
+            speech.notice = "Голос Моники недоступен. Используется eSpeak NG."
         if failed:
             speech.notice = f"Недоступен {failed[0]}. Для ответа используется {name}."
         return speech

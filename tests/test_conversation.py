@@ -105,14 +105,51 @@ class Conversation(unittest.TestCase):
             self.send("Надо немного посчитать")
         calc.assert_not_called()
 
-    def test_simple_requests_and_slash_commands_work_offline(self):
+    def test_simple_requests_work_offline(self):
         with patch("conversation.classify", side_effect=AssertionError), patch("actions.open_calculator") as calc:
             self.assertIn("Сейчас", self.send("Не подскажешь, сколько сейчас времени?").reply.text)
-            self.assertIn("Сейчас", self.send("/время").reply.text)
+            self.assertIn("обычной фразой", self.send("/калькулятор").reply.text)
             self.send("Мне нужен калькулятор")
             calc.assert_called_once()
             self.send("Запомни, что завтра тренировка в 8:30")
             self.assertEqual(self.memory.notes()[0][1], "завтра тренировка в 8:30")
+
+    def test_local_documents_and_app_without_ollama(self):
+        from PySide6.QtCore import QStandardPaths
+
+        with patch("conversation.classify", side_effect=AssertionError), patch(
+            "conversation.QStandardPaths.writableLocation", return_value=str(self.root)
+        ) as locate:
+            self.send('Моника, создай на рабочем столе файл "Мой план.txt": Купить хлеб')
+            locate.assert_called_with(QStandardPaths.StandardLocation.DesktopLocation)
+            self.assertEqual((self.root / "Мой план.txt").read_text("utf8"), "Купить хлеб")
+            self.send("Создай файл список.txt: Привет")
+            locate.assert_called_with(QStandardPaths.StandardLocation.DocumentsLocation)
+            self.assertIn("Привет", self.send("Прочитай файл список.txt").reply.text)
+            with patch("actions.application", return_value=Reply("Открыла")) as launch:
+                first = self.send("Запусти Krita")
+                launch.assert_not_called()
+                self.send("да", pending=first.pending)
+                launch.assert_called_once_with("Krita", search_only=False, cancel=self.cancel, progress=None)
+
+    def test_spoken_text_file_and_timer_need_no_model(self):
+        with patch("conversation.classify", side_effect=AssertionError), patch(
+            "conversation.QStandardPaths.writableLocation", return_value=str(self.root)
+        ):
+            first = self.send("создай txt файл и напиши привет")
+            second = self.send("Моника, создай текстовый файл и напиши в нём «Добрый день!»")
+            self.assertNotEqual(first.resource, second.resource)
+            self.assertEqual(Path(first.resource).read_text("utf8"), "привет")
+            self.assertEqual(Path(second.resource).read_text("utf8"), "Добрый день!")
+            named = self.root / "Мои тексты" / "Запись.txt"
+            self.send(f'Создай файл "{named}" и напиши туда привет')
+            self.send(f'Создай файл "{named}" и напиши другой текст')
+            self.assertEqual(named.read_text("utf8"), "привет")
+            self.assertEqual(self.send("Поставь таймер на 15 минут").timer_seconds, 900)
+            self.assertEqual(self.send("Моника, поставь таймер на пятнадцать минут.").timer_seconds, 900)
+            self.assertEqual(self.send("Таймер на час и две минуты").timer_seconds, 3720)
+            self.assertFalse(self.send("Таймер на 0 минут").timer_seconds)
+            self.assertIsNone(self.send("Как поставить таймер на 15 минут?"))
 
     def test_package_followup_keeps_exact_names_and_requires_confirmation(self):
         result = self.send("Поставь Pillow в мой проект")

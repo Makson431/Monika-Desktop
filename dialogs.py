@@ -140,8 +140,8 @@ class Preferences(Window):
         self.slider(audio, "rate", "Темп", -45, 75, "%")
         self.file(audio, "piper_model", "Голос Piper", "Модель Piper (*.onnx)")
         desc = label(
-            "Моника говорит по-русски по образцу русского кавера Sati Akura на Your Reality, когда он доступен. Озвучка создаётся локально. Запасной русский голос — Ксения. "
-            "Можно выбрать голос Piper. Без локального движка используется Edge TTS от Microsoft. "
+            "Голос Моники входит в готовую сборку и работает локально. При запуске из исходников "
+            "первое озвучивание загрузит голос (429 МБ). Можно выбрать свой голос Piper. "
             "Запись микрофона обрабатывает Whisper на компьютере.",
             "hint",
         )
@@ -240,7 +240,7 @@ class Journal(Window):
         notes.setReadOnly(True)
         notes.setPlainText(
             "\n\n".join(f"{ts}\n{body}" for ts, body in memory.notes())
-            or "Заметок пока нет. Напиши «/заметка» и текст."
+            or "Заметок пока нет. Напиши «Запомни» и текст."
         )
         tabs.addTab(notes, "Заметки")
         self.load_more()

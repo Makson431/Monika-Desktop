@@ -82,7 +82,7 @@ class NativeInterface(unittest.TestCase):
         )
 
     def test_command_history_and_copy(self):
-        self.ctl.panel.entry.setText("/заметка Разобрать физику")
+        self.ctl.panel.entry.setText("Запомни Разобрать физику")
         self.ctl.panel.send_button.click()
         self.until(lambda: bool(self.ctl.panel.full))
         self.ctl.panel.copy.click()
@@ -93,6 +93,15 @@ class NativeInterface(unittest.TestCase):
         journal = Journal(self.ctl.memory, self.ctl.panel)
         self.assertIn("Разобрать физику", journal.text.toPlainText())
         journal.deleteLater()
+
+    def test_countdown_survives_a_new_message(self):
+        with patch.object(self.ctl.tray, "showMessage") as notify, patch.object(self.app, "beep"):
+            self.ctl.send("Поставь таймер на 1 секунду")
+            self.until(lambda: "Поставила таймер" in self.ctl.panel.full)
+            self.ctl.send("Который час?")
+            self.until(lambda: "Сейчас" in self.ctl.panel.full)
+            self.until(lambda: notify.called)
+            notify.assert_called_once_with("Моника · Таймер", "Время вышло!")
 
     def test_real_widget_recovers_from_connection_failure(self):
         with patch("main.ask", side_effect=ConnectionLost("Нет связи с Ollama")):
@@ -169,7 +178,7 @@ class NativeInterface(unittest.TestCase):
     def test_package_dialog_decline_and_cancel_do_not_start_uv(self):
         ctl = self.ctl
         root = Path(self.tmp.name)
-        command = f'/пакет requests pillow в "{root}"'
+        command = f'Установи пакеты requests pillow в "{root}"'
         with patch("project_packages.find_uv") as uv:
             ctl.send(command)
             self.until(lambda: ctl.package_dialog is not None)
@@ -181,7 +190,7 @@ class NativeInterface(unittest.TestCase):
             self.assertFalse(ctl.busy)
             ctl.send(command)
             self.until(lambda: ctl.package_dialog is not None)
-            ctl.send("/время")
+            ctl.send("Который час?")
             self.until(lambda: "Сейчас" in ctl.panel.full)
             self.assertIsNone(ctl.package_dialog)
             uv.assert_not_called()

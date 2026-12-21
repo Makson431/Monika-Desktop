@@ -26,13 +26,15 @@ jobs:
         run: xvfb-run -a uv run --no-sync python -c "from PySide6.QtWidgets import QApplication; from screen_capture import capture_screens; app = QApplication([]); assert capture_screens(app.screens())"
       - name: Load the bundled Russian wake model
         run: uv run --no-sync python -c "from listener import wake_model; assert wake_model()"
+      - name: Bundle verified offline Russian voice
+        run: uv run --no-sync python voice_pack.py
       - name: Build native desktop package
         run: uv run --no-sync pyinstaller --noconfirm MonikaDesktop.spec
       - name: Assemble and verify Linux launcher
         if: runner.os == 'Linux'
         run: |
           mv dist/MonikaDesktop Linux/
-          sh Linux/Start-Monika.sh --check-startup
+          sh Linux/Start-Monika.sh --check-startup --check-voice
           tar czf MonikaDesktop-Linux.tar.gz Linux
         env:
           QT_QPA_PLATFORM: offscreen
@@ -41,7 +43,7 @@ jobs:
         shell: pwsh
         run: |
           Move-Item -LiteralPath dist/MonikaDesktop -Destination Windows/
-          cmd /c Windows\\Start-Monika.cmd --check-startup
+          cmd /c Windows\\Start-Monika.cmd --check-startup --check-voice
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           7z a -tzip MonikaDesktop-Windows.zip Windows
         env:
@@ -49,7 +51,7 @@ jobs:
       - name: Verify and archive macOS app
         if: runner.os == 'macOS'
         run: |
-          dist/MonikaDesktop.app/Contents/MacOS/MonikaDesktop --check-startup
+          dist/MonikaDesktop.app/Contents/MacOS/MonikaDesktop --check-startup --check-voice
           ditto -c -k --keepParent dist/MonikaDesktop.app MonikaDesktop-macOS.zip
         env:
           QT_QPA_PLATFORM: offscreen
@@ -74,4 +76,4 @@ jobs:
       - name: Publish desktop downloads
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" MonikaDesktop-Linux.tar.gz MonikaDesktop-Windows.zip --repo "$GITHUB_REPOSITORY" --verify-tag --title "Monika Desktop $GITHUB_REF_NAME" --notes "Windows x64 Рё Linux x86-64. Р Р°СЃРїР°РєСѓР№С‚Рµ Р°СЂС…РёРІ Рё РѕС‚РєСЂРѕР№С‚Рµ С„Р°Р№Р» Start-Monika РІ РїР°РїРєРµ СЃРІРѕРµР№ СЃРёСЃС‚РµРјС‹."
+        run: gh release create "$GITHUB_REF_NAME" MonikaDesktop-Linux.tar.gz MonikaDesktop-Windows.zip --repo "$GITHUB_REPOSITORY" --verify-tag --title "Monika Desktop $GITHUB_REF_NAME" --notes "Windows x64 и Linux x86-64. Распакуйте архив целиком и запустите Start-Monika в папке своей системы. Русский голос Моники входит в сборку. Напишите или скажите «Создай txt файл и напиши привет» или «Поставь таймер на 15 минут». Оставьте приложение запущенным до сигнала. Модель голоса XTTS v2 распространяется по лицензии CPML для некоммерческого использования."

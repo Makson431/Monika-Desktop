@@ -33,7 +33,7 @@ for package in packages:
     hidden += modules
 # В переносимом выпуске остаются METADATA и лицензии фактических зависимостей.
 distributions = ["faster-whisper", "edge-tts", "httpx", "PySide6", "Pillow", "truststore",
-                 "PyInstaller", "uv", "pyflakes", "espeakng-loader"]
+                 "PyInstaller", "uv", "pyflakes", "espeakng-loader", "num2words"]
 if sys.platform == "win32":
     distributions.append("pywin32")
     python_license = Path(sys.base_prefix) / "LICENSE.txt"

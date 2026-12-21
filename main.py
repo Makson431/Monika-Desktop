@@ -270,6 +270,8 @@ class Assistant(QObject):
                 self._chat(job)
                 return
             if isinstance(result, Result):
+                if result.timer_seconds:
+                    self.start_countdown(result.timer_seconds)
                 self.private_reply = result.private
                 self.pending, self.resource = result.pending, result.resource
                 self.context_until = time.monotonic() + 120
@@ -350,6 +352,25 @@ class Assistant(QObject):
                 if lane == "brain":
                     self.panel.entry.setText(self.question)
                     self.panel.entry.selectAll()
+
+    def start_countdown(self, seconds):
+        timer = QTimer(self)
+        timer.setSingleShot(True)
+        timer.setTimerType(Qt.TimerType.PreciseTimer)
+
+        def finished():
+            timer.deleteLater()
+            if self.closing:
+                return
+            message = "Время вышло!"
+            self.app.beep()
+            self.tray.showMessage("Моника · Таймер", message)
+            self.panel.notice_text(message)
+            if not self.busy and not self.concealed and self.panel.isVisible():
+                self._read_answer(self.generation, message)
+
+        timer.timeout.connect(finished)
+        timer.start(seconds * 1000)
 
     def _read_answer(self, job, text):
         if not self.cfg.tts:
@@ -610,7 +631,7 @@ class Assistant(QObject):
         menu.addAction("Написать сообщение", lambda: self.open_chat(True))
         menu.addAction("Редактировать файл в PyCharm…", self.edit_in_ide)
         menu.addAction("Написать код в PyCharm…", self.start_code)
-        menu.addAction("Команды для файлов", lambda: self.send("/файлы"))
+        menu.addAction("Команды для файлов", lambda: self.send("Команды для файлов"))
         menu.addAction("История разговоров", self.journal)
         menu.addSeparator()
         menu.addAction("Настройки", lambda: self.preferences(0))
@@ -740,6 +761,12 @@ def main():
 
         with tempfile.TemporaryDirectory() as directory:
             wake_model()
+            if "--check-voice" in sys.argv:
+                from portable_voice import load_voice
+                from voice_pack import NAME
+                samples = load_voice(ROOT / "models" / NAME).speak("Привет! Я Моника.", 0, threading.Event())
+                if len(samples) < 4800 or not samples.any():
+                    raise RuntimeError("Упакованная модель не озвучила проверочную фразу.")
             validate_python("print('OK')", "smoke.py", check_names=True)
             speech = bundled_audio("Проверка голоса.", 0, threading.Event())
             if not speech.levels.any():

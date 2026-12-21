@@ -12,6 +12,9 @@ try {
     & uv run --no-sync python -m unittest discover -s tests -v
     if ($LASTEXITCODE -ne 0) { throw "Проверки не прошли. Сборка остановлена." }
 
+    & uv run --no-sync python voice_pack.py
+    if ($LASTEXITCODE -ne 0) { throw "Не удалось подготовить голос Моники." }
+
     # PyInstaller создаёт EXE и папку с Qt, кодеками, спрайтами и лицензиями.
     & uv run --no-sync pyinstaller MonikaDesktop.spec
     if ($LASTEXITCODE -ne 0) { throw "PyInstaller не завершил сборку." }

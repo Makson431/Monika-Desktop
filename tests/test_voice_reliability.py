@@ -20,12 +20,16 @@ class SynthesisTests(unittest.TestCase):
         self.cancel = threading.Event()
         self.sample = voice.pack_speech([0, 500, -500, 0], 22050)
         self.enterContext(patch.object(voice, "_edge_retry_at", 0.0))
+        self.pack = self.enterContext(patch("voice.voice_directory", return_value=None))
         self.local = self.enterContext(patch("reference_voice.installation", return_value=None))
         self.edge = self.enterContext(patch("voice.edge_audio"))
         self.system = self.enterContext(patch("voice.system_audio", return_value=self.sample))
+        self.real_bundled = voice.bundled_audio
+        self.reserve = self.enterContext(patch("voice.bundled_audio", return_value=self.sample))
 
     def test_bundled_russian_voice_ten_offline_requests(self):
         self.system.side_effect = OSError("Системных голосов нет")
+        self.reserve.side_effect = self.real_bundled
         for number, rate in enumerate(range(-45, 76, 13), 1):
             with self.subTest(number=number, rate=rate):
                 speech = voice.synthesize(
@@ -43,6 +47,17 @@ class SynthesisTests(unittest.TestCase):
                 self.assertGreater(float(max(speech.levels)), 0.01)
         self.edge.assert_not_called()
 
+    def test_portable_voice_is_local_and_preferred(self):
+        self.pack.return_value = "profile"
+        with patch("portable_voice.load_voice") as load:
+            load.return_value.speak.return_value = np.array([3, -3000, 1000], dtype=np.int16)
+            speech = voice.synthesize("Привет", 0, "", self.cancel, local_only=True)
+            self.assertTrue(speech.wave.startswith(b"RIFF"))
+            load.assert_called_once_with("profile")
+        self.system.assert_not_called()
+        self.reserve.assert_not_called()
+        self.edge.assert_not_called()
+
     def test_missing_piper_stays_offline(self):
         speech = voice.synthesize("Личный ответ", 0, "no-such-model.onnx", self.cancel)
         self.assertIn("Piper", speech.notice)
@@ -54,7 +69,7 @@ class SynthesisTests(unittest.TestCase):
         with patch("reference_voice.generate", return_value=b"not audio"):
             speech = voice.synthesize("Привет", 0, "", self.cancel)
         self.assertIn("локальный голос", speech.notice)
-        self.system.assert_called_once()
+        (self.reserve if os.name == "nt" else self.system).assert_called_once()
         self.edge.assert_not_called()
 
     def test_transient_failure_retries_edge(self):
@@ -72,7 +87,7 @@ class SynthesisTests(unittest.TestCase):
         self.assertIn("Edge TTS", first.notice)
         voice.synthesize("Вторая фраза", 0, "", self.cancel)
         self.edge.assert_awaited_once()
-        self.assertEqual(self.system.call_count, 2)
+        self.assertEqual((self.reserve if os.name == "nt" else self.system).call_count, 2)
 
     def test_network_recovery_when_both_reserves_fail_during_cooldown(self):
         voice._edge_retry_at = time.monotonic() + 10

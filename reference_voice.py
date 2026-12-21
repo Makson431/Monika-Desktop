@@ -66,7 +66,7 @@ def _start(files):
     python, *model_args = files
     DATA.mkdir(parents=True, exist_ok=True)
     with (DATA/"reference-voice.log").open("w", encoding="utf-8") as log:
-        _child = subprocess.Popen([str(python), "-u", str(ROOT/"reference_worker.py"), *map(str, model_args)],
+        _child = subprocess.Popen([str(python), "-I", "-u", str(ROOT/"reference_worker.py"), *map(str, model_args)],
                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, encoding="utf-8",
                                   env={**os.environ, "PYTHONIOENCODING":"utf-8", "PYTHONUTF8":"1"},
                                   creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))

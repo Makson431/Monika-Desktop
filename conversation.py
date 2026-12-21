@@ -1,13 +1,16 @@
 """Общий путь для набранных и распознанных на слух просьб."""
 import re
 from dataclasses import dataclass, replace
+from functools import lru_cache
 from pathlib import Path
+
+from PySide6.QtCore import QStandardPaths
 
 import actions
 from brain import Reply
 from filesystem import FileCommand, file_path, parse_file_command, run_file_command, unquote
 from intents import APPS, FILES, SIMPLE, Intent, Pending, classify
-from natural_phrases import APP_NAMES, BUILTINS, MULTIPLE, parse_phrase
+from natural_phrases import APP_NAMES, BUILTINS, MULTIPLE, PREFIX, TAIL, parse_phrase
 from project_packages import normalize_packages
 
 
@@ -17,6 +20,7 @@ class Result:
     pending: Pending | None = None
     resource: str = ""
     private: bool = True
+    timer_seconds: int = 0
 
 
 QUESTIONS = {
@@ -76,21 +80,160 @@ def _from_file(command):
     return Intent(command.operation, command.content, command.source, command.target)
 
 
+LOCAL_FOLDERS = {
+    "на рабочем столе": QStandardPaths.StandardLocation.DesktopLocation,
+    "на рабочий стол": QStandardPaths.StandardLocation.DesktopLocation,
+    "в документах": QStandardPaths.StandardLocation.DocumentsLocation,
+    "в документы": QStandardPaths.StandardLocation.DocumentsLocation,
+    "в загрузках": QStandardPaths.StandardLocation.DownloadLocation,
+    "в загрузки": QStandardPaths.StandardLocation.DownloadLocation,
+}
+
+
+def _document_location(name):
+    name = name.strip()
+    for phrase, folder in LOCAL_FOLDERS.items():
+        if name.casefold() == phrase:
+            return "", folder
+        if name.casefold().startswith(phrase + " "):
+            return name[len(phrase):].strip(), folder
+        if name.casefold().endswith(" " + phrase):
+            return name[:-len(phrase)].strip(), folder
+    return name, QStandardPaths.StandardLocation.DocumentsLocation
+
+
+def _document_path(name, location):
+    directory = QStandardPaths.writableLocation(location)
+    return (Path(directory) if directory else Path.home()) / name
+
+
 def _direct(line):
-    """Сохраняем точные старые форматы и не принимаем просьбу целиком за путь."""
-    if line.startswith("/"):
-        return None
+    """Сохраняем точные форматы и не принимаем просьбу целиком за путь."""
     try:
         command = parse_file_command(line)
     except ValueError:
         return None
-    if command and command.operation != "help":
-        if command.operation == "search":
-            if re.fullmatch(r"[\w.*? -]+", command.source) and "." in command.source:
-                return _from_file(command)
-        elif _path_answer(command.source) == command.source:
+    if not command or command.operation == "help":
+        return None
+    if command.operation == "search":
+        if re.fullmatch(r"[\w.*? -]+", command.source) and "." in command.source:
             return _from_file(command)
+    elif _path_answer(command.source) == command.source:
+        return _from_file(command)
+    elif command.operation in {"read", "open", "write", "append", "edit", "create"}:
+        name, location = _document_location(command.source)
+        name = unquote(name)
+        if re.fullmatch(r"[\w-][\w .()-]*\.[\w-]+", name):
+            return replace(_from_file(command), path=str(_document_path(name, location)))
     return None
+
+
+CREATE_TEXT = re.compile(
+    r"(?:создай|сделай|создать|создашь)\s+(?:мне\s+)?"
+    r"(?:(на рабочем столе|в документах|в загрузках)\s+)?(?:новый\s+)?"
+    r"(?:(txt|тхт|текстовый|тэ икс тэ|ти экс ти)[ -]+)?файл\b(.*)", re.I | re.S,
+)
+WRITE_TEXT = re.compile(
+    r"\s*,?\s+(?:и\s+)?(?:напиши|запиши|добавь)(?:\s+(?:в\s+н[её]м|в\s+него|туда))?"
+    r"(?:\s*:\s*|\s+)(.+)", re.I | re.S,
+)
+
+
+def _create_text(line, cancel):
+    request = CREATE_TEXT.fullmatch(line)
+    if not request:
+        return None
+    prefix, kind, tail = request.groups()
+    write = WRITE_TEXT.search(tail)
+    if write:
+        name, content = tail[:write.start()], write[1]
+    elif MULTIPLE.search(tail):
+        return None
+    elif re.search(r":\s|\n", tail):
+        from filesystem import split_content
+
+        name, content = split_content(tail) if not tail.strip().startswith(":") else ("", tail.strip()[1:].lstrip())
+    else:
+        name, content = tail, ""
+    name, location = _document_location(name.strip().rstrip("!?"))
+    if prefix:
+        location = LOCAL_FOLDERS[prefix.casefold()]
+    name = re.sub(r"^(?:с именем|под названием|с названием)\s+", "", name, flags=re.I)
+    name = unquote(name)
+    if name.casefold() in {"txt", "тхт", "формата txt"}:
+        name, kind = "", "txt"
+    absolute = _path_answer(name)
+    if absolute:
+        if not name.casefold().endswith(".txt"):
+            return None
+    elif name:
+        if not re.fullmatch(r"[\w-][\w .()-]*", name) or MULTIPLE.search(name):
+            return None
+        if not Path(name).suffix:
+            if not kind and not write:
+                return None
+            name += ".txt"
+        if not name.casefold().endswith(".txt"):
+            return None
+    elif not kind and not write:
+        return None
+    content = unquote(content) if write else content
+    for number in range(1, 10001):
+        if cancel.is_set():
+            raise InterruptedError
+        filename = name or ("Заметка.txt" if number == 1 else f"Заметка ({number}).txt")
+        path = file_path(absolute) if absolute else _document_path(filename, location)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            stream = path.open("x", encoding="utf-8")
+        except FileExistsError:
+            if name:
+                return Result(Reply(f"Файл уже существует. Выбери другое имя.\n{path}"))
+            continue
+        try:
+            with stream:
+                stream.write(content)
+        except OSError:
+            path.unlink(missing_ok=True)
+            raise
+        return Result(Reply(f"Создала файл {path.name}.\n{path}"), resource=str(path))
+    raise FileExistsError("Укажи свободное имя для файла.")
+
+
+@lru_cache(maxsize=1)
+def _spoken_numbers():
+    from num2words import num2words
+
+    numbers = {num2words(n, lang="ru"): n for n in range(1, 100)}
+    for word, value in list(numbers.items()):
+        numbers[re.sub(r"\bодин$", "одну", re.sub(r"\bдва$", "две", word))] = value
+    return numbers
+
+
+def _timer(line):
+    match = re.fullmatch(r"(?:(?:поставь|поставить|запусти|засеки|установи|включи)\s+(?:мне\s+)?)?"
+                         r"таймер(?:\s+(?:на\s+)?(.+))?", line, re.I)
+    if not match:
+        return None
+    duration = (match[1] or "").casefold().strip()
+    if line.casefold().startswith("таймер ") and not line.casefold().startswith("таймер на "):
+        return None
+    rest = duration
+    seconds = 0
+    while rest:
+        part = re.match(r"(?:(\d{1,6}|[а-яё]+(?:\s+[а-яё]+)??)\s*)??"
+                        r"(час(?:а|ов)?|ч|минут(?:у|ы|а)?|мин|м|секунд(?:у|ы|а)?|сек|с)\b", rest)
+        if not part:
+            break
+        amount = part[1] or "1"
+        value = int(amount) if amount.isdecimal() else _spoken_numbers().get(amount)
+        if not value:
+            break
+        seconds += value * {"ч": 3600, "м": 60, "с": 1}[part[2][0]]
+        rest = re.sub(r"^,?\s*(?:и\s+)?", "", rest[part.end():])
+    if rest or not 1 <= seconds <= 2_147_483:
+        return Result(Reply("Укажи длительность, например «Поставь таймер на 15 минут»."))
+    return Result(Reply(f"Поставила таймер на {duration}."), timer_seconds=seconds)
 
 
 def _followup_edit(line, resource):
@@ -190,21 +333,19 @@ def respond(text, cfg, memory, cancel, generating=None, progress=None, confirm=N
             path = line
         if path:
             return _execute(replace(pending.intent, **{pending.field: path}), *callbacks)
-    if line.startswith("/") or short in ("команды для файлов", "помощь с файлами"):
-        # Существующие команды со слешем принимаются только от пользователя.
-        try:
-            command = parse_file_command(line)
-        except ValueError:
-            command = None
-        if command and command.operation in VERBS:
-            return _execute(_from_file(command), *callbacks, explicit=True)
-        reply = actions.run_command(text, cfg, memory, cancel, generating, progress, confirm)
-        return Result(reply, private=actions.is_file_request(text) or line.startswith("/заметка")) if reply else None
+    if line.startswith("/"):
+        return Result(Reply("Скажи обычной фразой, например «Открой браузер» или «Создай текстовый файл»."))
+    if short in ("команды для файлов", "помощь с файлами"):
+        return Result(actions.run_command(text, cfg, memory, cancel, generating, progress, confirm))
     # Отрицания в имени документа («не трогать.txt») не относятся к просьбе.
     instruction = re.sub(r'"[^"\n]+"|«[^»\n]+»', "…", line)
     if line.startswith(('"', "«")) or EXPLANATION.search(instruction):
         return None
-    intent = _direct(line)
+    local = PREFIX.sub("", line)
+    result = _timer(TAIL.sub("", local.rstrip(" .!?"))) or _create_text(local, cancel)
+    if result:
+        return result
+    intent = _direct(local)
     if intent:
         return _execute(intent, *callbacks, explicit=True)
     intent = parse_phrase(line)
@@ -221,6 +362,8 @@ def respond(text, cfg, memory, cancel, generating=None, progress=None, confirm=N
             return Result(actions.run_command(text, cfg, memory, cancel, generating, progress, confirm))
         elif re.fullmatch(r"(?:открой|запусти|найди) приложение\s+.+", line, re.I):
             return Result(actions.run_command(text, cfg, memory, cancel, generating, progress, confirm))
+        elif app := re.fullmatch(r"(?:открой|запусти)\s+(?:мне\s+)?(?:программу\s+)?(?!файл\b|папку\b)([\w][\w .+#-]{0,79})[!?]?", line, re.I):
+            intent = Intent("open_app", app[1].rstrip(" ."))
         else:
             intent = classify(line, cancel)
     if intent is None:

@@ -282,7 +282,7 @@ class ReplyPanel(QWidget):
         choices = QHBoxLayout()
         for txt, cmd in (
             ("Который час?", "Который час?"),
-            ("Создать заметку", "/заметка "),
+            ("Создать заметку", "Запомни "),
         ):
             button = QPushButton(txt)
             button.setObjectName("small")
