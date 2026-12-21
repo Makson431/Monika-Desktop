@@ -52,6 +52,7 @@ class Assistant(QObject):
         self.voice_playing = self.voice_pending = False
         self.drafting = False
         self.recorder = Recorder(self)
+        self.recorder.devices.audioInputsChanged.connect(self._inputs_changed)
         self.whisper = Transcriber()
         self.workers = Workers()
         self.workers.event.connect(self._event, Qt.ConnectionType.QueuedConnection)
@@ -342,23 +343,29 @@ class Assistant(QObject):
                 self._spoken()
         elif kind == "whisper":
             self.decoding = False
-            transcript, ended, duration = result
+            transcript, ended, duration, *metadata = result
+            addressed, announced, notice = metadata or (False, False, "")
             match = WAKE.match(transcript)
+            waiting = self.wake_deadline and ended >= self.wake_since and ended - duration <= self.wake_deadline
             if match:
                 query = transcript[match.end():].strip()
                 if not query:
-                    self.wake_since = ended
-                    self.wake_deadline = time.monotonic() + 8
-                    self.status(LISTEN)
-            elif self.wake_deadline and ended >= self.wake_since and ended - duration <= self.wake_deadline:
+                    self._await_command(ended)
+            elif addressed or waiting:
                 query = transcript
+                if not query:
+                    self._await_command(ended, "Не расслышала. Повтори команду без имени.")
             else:
                 query = ""
-            if not query and not self.wake_deadline and self.state == LISTEN:
+                if announced:
+                    self.panel.notice_text("Не разобрала обращение. Повтори с именем «Моника».")
+            if not query and not self.wake_deadline and self.state in (LISTEN, PROCESS):
                 self.status(ONLINE)
             if query:
                 self.send(query, voice=True)
-            elif self.pending_voice:
+            if notice and (query or match or announced or waiting):
+                self.panel.notice_text(notice)
+            if not query and self.pending_voice:
                 self.heard(*self.pending_voice.popleft())
         elif kind == "error":
             lane, exc = result
@@ -478,34 +485,64 @@ class Assistant(QObject):
         self.panel.notice_text("Микрофон: " + message[:240])
         self.update_tray()
 
+    def _inputs_changed(self):
+        if self.closing or not self.cfg.wake_enabled:
+            return
+        devices = self.recorder.devices
+        selected = self.cfg.microphone_id or bytes(devices.defaultAudioInput().id()).hex()
+        available = any(bytes(item.id()).hex() == selected for item in devices.audioInputs())
+        if self.recorder.source and (not available or self.recorder.input_id != selected):
+            self.interrupt()
+        if self.mic_fault and available:
+            self.mic_fault = False
+            self.panel.notice_text("")
+            self.update_tray()
+        # The next listen() tick opens only the selected device, subject to permissions.
+
+    def _await_command(self, ended, message="Слушаю. Скажи, что сделать."):
+        if not self.panel.isVisible():
+            self.open_chat()
+        self.wake_since = ended
+        self.wake_deadline = time.monotonic() + 8
+        self.status(LISTEN)
+        self.panel.notice_text(message)
+
     def stream_event(self, stream, event, samples, ended):
-        if (self.closing or stream is not self.recorder.stream or self.busy
-            or self.concealed or self.menu_open or self.app.activeModalWidget()):
+        if self.closing or stream is not self.recorder.stream:
+            return
+        if event == "error":
+            self.microphone_error(samples)
+            return
+        if self.busy or self.concealed or self.menu_open or self.app.activeModalWidget():
             return
         if event == "partial":
             if not self.panel.isVisible():
                 self.open_chat()
             self.status(LISTEN)
         elif event == "name":
-            if not self.panel.isVisible():
-                self.open_chat()
-            self.wake_since = ended
-            self.wake_deadline = time.monotonic() + 8
-            self.status(LISTEN)
+            self._await_command(ended)
         else:
-            self.heard(samples, ended)
+            clip, fallback, announced = samples
+            self.heard(clip, ended, fallback, announced)
 
-    def heard(self, samples, ended):
+    def heard(self, samples, ended, fallback="", announced=False):
         if self.busy or self.concealed or not self.cfg.wake_enabled or self.mic_fault:
             return
         if self.decoding:
-            self.pending_voice.append((samples, ended))
+            self.pending_voice.append((samples, ended, fallback, announced))
             return
         self.decoding = True
         device, token, model = self.cfg.device, self.cancel, self.cfg.speech_model
-        self.workers.submit("whisper", self.generation, token, lambda: (
-            self.whisper.recognize(samples, device, token, model), ended, len(samples) / 16000
-        ))
+        addressed = bool(WAKE.match(fallback))
+        if addressed or announced or self.wake_deadline:
+            self.status(PROCESS)
+            self.panel.notice_text("Распознаю речь…")
+
+        def decode():
+            text, notice = self.whisper.decode(samples, device, token, model, fallback)
+            return text, ended, len(samples) / 16000, addressed, announced, notice
+
+        self.workers.submit("whisper", self.generation, token, decode)
 
     def listen(self, now):
         if self.busy or self.concealed or self.app.activeModalWidget() or self.menu_open:
@@ -533,6 +570,8 @@ class Assistant(QObject):
         ):
             self.wake_deadline = 0
             self.status(ONLINE)
+            if not self.pending:
+                self.panel.notice_text("Не услышала команду. Скажи «Моника» и повтори просьбу.")
 
     def microphone_permission_result(self, *_):
         self.mic_permission_pending = False
@@ -634,6 +673,8 @@ class Assistant(QObject):
             or self.cfg.wake_enabled != cfg.wake_enabled or self.cfg.tts and not cfg.tts and self.busy):
             self.interrupt()
         cfg.save()
+        if self.cfg.device != cfg.device:
+            self.whisper.cuda_failed = False
         self.pet.cfg = self.panel.cfg = self.cfg = cfg
         self.timer.setInterval(34 if cfg.economy else 17)
         if art:
@@ -820,11 +861,14 @@ def main():
     if "--check-startup" in sys.argv:
         import tempfile
         from pathlib import Path
-        from listener import wake_model
+        from listener import FRAME, SpeechDetector, wake_model
+        import numpy as np
         from voice import bundled_audio
 
         with tempfile.TemporaryDirectory() as directory:
             wake_model()
+            if not 0 <= SpeechDetector()(np.zeros(FRAME, np.float32)) <= 1:
+                raise RuntimeError("Не удалось проверить модель распознавания речи.")
             if "--check-voice" in sys.argv:
                 from portable_voice import load_voice
                 from voice_pack import NAME

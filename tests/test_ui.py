@@ -433,6 +433,52 @@ class NativeInterface(unittest.TestCase):
         QTest.keyClick(panel.entry, Qt.Key.Key_Return, Qt.KeyboardModifier.ShiftModifier)
         self.assertIn("\n", panel.entry.text())
 
+    def test_reconnect_only_selected_microphone(self):
+        from unittest.mock import Mock
+        ctl = self.ctl
+        device = Mock()
+        device.id.return_value = b"headset"
+        ctl.cfg.microphone_id = b"camera".hex()
+        ctl.cfg.wake_enabled = True
+        ctl.mic_fault = True
+        with patch.object(ctl.recorder, "devices") as devices:
+            devices.audioInputs.return_value = [device]
+            ctl._inputs_changed()
+            self.assertTrue(ctl.mic_fault)
+            device.id.return_value = b"camera"
+            ctl._inputs_changed()
+            self.assertFalse(ctl.mic_fault)
+        ctl.cfg.wake_enabled = False
+
+    def test_vosk_wake_survives_whisper_omitting_name(self):
+        ctl = self.ctl
+        ctl.cfg.wake_enabled = True
+        stream = ctl.recorder.stream = object()
+        with patch.object(ctl.recorder, "start"), patch.object(ctl, "send") as send, patch.object(
+            ctl.whisper, "decode", return_value=("Открой YouTube", "")
+        ):
+            now = time.monotonic()
+            ctl.stream_event(stream, "partial", None, now)
+            ctl.stream_event(stream, "clip", (bytes(16000), "моника открой ютуб", True), now)
+            self.until(lambda: send.called)
+            send.assert_called_once_with("Открой YouTube", voice=True)
+            send.reset_mock()
+            ctl.stream_event(stream, "clip", (bytes(16000), "открой ютуб", True), now)
+            self.until(lambda: not ctl.decoding)
+            send.assert_not_called()
+        ctl.cfg.wake_enabled = False
+
+    def test_name_then_quiet_request_keeps_listening_after_empty_result(self):
+        ctl = self.ctl
+        now = time.monotonic()
+        stream = ctl.recorder.stream = object()
+        with patch.object(ctl, "send") as send:
+            ctl.stream_event(stream, "name", None, now)
+            ctl._event(ctl.generation, "whisper", ("", now + 1, 0.6))
+            self.assertIn("Повтори", ctl.panel.notice.text())
+            ctl._event(ctl.generation, "whisper", ("Который час?", now + 2, 1.0))
+            send.assert_called_once_with("Который час?", voice=True)
+
     def test_wake_requires_name_and_handles_pause(self):
         ctl = self.ctl
         with patch.object(ctl, "send") as send:
