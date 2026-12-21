@@ -22,6 +22,7 @@ def payload(action="chat", subject="", path="", target="", **extra):
 
 class Conversation(unittest.TestCase):
     def setUp(self):
+        self.editor = self.enterContext(patch("system_apps.open_editor"))
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name).resolve()
@@ -127,6 +128,41 @@ class Conversation(unittest.TestCase):
             self.send("Запомни, что завтра тренировка в 8:30")
             self.assertEqual(self.memory.notes()[0][1], "завтра тренировка в 8:30")
 
+    def test_websites_by_name_and_address_work_offline(self):
+        with patch("conversation.classify", side_effect=AssertionError), patch(
+            "actions.webbrowser.open", return_value=True
+        ) as browser:
+            for phrase, address in [
+                ("Моника, открой ютуб", "https://www.youtube.com/"),
+                ("Open YouTube!", "https://www.youtube.com/"),
+                ("Открой, пожалуйста, сайт «Гит Хаб»", "https://github.com/"),
+                ("Перейди на GitHub", "https://github.com/"),
+                ("Открой сайт дискорд", "https://discord.com/"),
+                ("Открой Telegram в браузере", "https://web.telegram.org/"),
+                ("Открой Wikipedia", "https://www.wikipedia.org/"),
+                ("Открой example.org/AbC?q=Test", "https://example.org/AbC?q=Test"),
+                ("Зайди на сайт пример.рф", "https://пример.рф"),
+            ]:
+                with self.subTest(phrase=phrase):
+                    self.send(phrase)
+                    browser.assert_called_once_with(address, new=2)
+                    browser.reset_mock()
+            self.send("Открой ютуб и найди видео с котятами")
+            from urllib.parse import parse_qs, urlsplit
+            url = urlsplit(browser.call_args.args[0])
+            self.assertEqual(url.netloc, "www.youtube.com")
+            self.assertEqual(parse_qs(url.query), {"search_query": ["видео с котятами"]})
+
+    def test_websites_do_not_shadow_apps_or_launch_untrusted_schemes(self):
+        with patch("actions.webbrowser.open") as browser, patch("actions.application", return_value=Reply("OK")) as app:
+            self.send("Открой Дискорд")
+            app.assert_called_once()
+            for phrase in ["Не открывай Ютуб", "Как открыть YouTube?", "Открой сайт file:///tmp/a",
+                           "Открой сайт javascript:alert(1)", "Открой сайт https://a.com@b.com",
+                           "Открой YouTube или запусти калькулятор", "Открой сайт незнакомая площадка"]:
+                self.send(phrase)
+            browser.assert_not_called()
+
     def test_local_documents_and_app_without_ollama(self):
         from PySide6.QtCore import QStandardPaths
 
@@ -150,6 +186,7 @@ class Conversation(unittest.TestCase):
             "conversation.QStandardPaths.writableLocation", return_value=str(self.root)
         ):
             first = self.send("создай txt файл и напиши привет")
+            self.editor.assert_called_once_with(Path(first.resource))
             second = self.send("Моника, создай текстовый файл и напиши в нём «Добрый день!»")
             self.assertNotEqual(first.resource, second.resource)
             self.assertEqual(Path(first.resource).read_text("utf8"), "привет")
@@ -157,6 +194,7 @@ class Conversation(unittest.TestCase):
             named = self.root / "Мои тексты" / "Запись.txt"
             self.send(f'Создай файл "{named}" и напиши туда привет')
             self.send(f'Создай файл "{named}" и напиши другой текст')
+            self.assertEqual(self.editor.call_count, 3)
             self.assertEqual(named.read_text("utf8"), "привет")
             self.assertEqual(self.send("Поставь таймер на 15 минут").timer_seconds, 900)
             self.assertEqual(self.send("Моника, поставь таймер на пятнадцать минут.").timer_seconds, 900)

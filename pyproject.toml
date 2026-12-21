@@ -1,6 +1,6 @@
 [project]
 name = "monika-desktop"
-version = "1.2.2"
+version = "1.2.3"
 description = "Русскоязычный настольный помощник для Windows, Linux и macOS"
 requires-python = ">=3.11,<3.13"
 dependencies = [

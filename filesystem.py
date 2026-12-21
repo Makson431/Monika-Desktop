@@ -7,7 +7,7 @@ from urllib.parse import unquote as decode_uri, urlsplit
 from dataclasses import dataclass
 from pathlib import Path
 
-from system_apps import open_default
+from system_apps import open_default, show_created
 from brain import Reply
 from emotions import Emotion
 from file_editor import Document, check_cancelled, disk_roots, generate_file, validate_python
@@ -225,16 +225,16 @@ def run_file_command(command, cancel, generating=None, progress=None, *, confirm
             content = command.content
         check_cancelled(cancel)
         doc.save(content)
-        details = ""
+        details = "\n\n" + show_created(doc.path, cancel) if doc.before is None else ""
         if path.suffix.casefold() in {".py", ".pyw"}:
             try:
                 environment = prepare_project(path, cancel, progress=progress, always=False, confirm=confirm)
                 if environment.python is not None or environment.declined:
-                    details = "\n\n" + environment.describe()
+                    details += "\n\n" + environment.describe()
             except InterruptedError:
                 raise
             except (OSError, ValueError) as exc:
-                details = "\n\nФайл сохранён. Установка зависимостей не завершена: " + str(exc)
+                details += "\n\nФайл сохранён. Установка зависимостей не завершена: " + str(exc)
         return Reply(f"Сохранила файл:\n{path}{details}", Emotion.HAPPY)
     if not path.exists() and not path.is_symlink():
         raise FileNotFoundError(str(path))

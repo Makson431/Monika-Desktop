@@ -23,14 +23,27 @@ def open_editor(path=None):
     elif sys.platform == "darwin":
         subprocess.Popen(["open", "-a", "TextEdit", *args])
     else:
-        for name in ("gnome-text-editor", "gedit", "kate", "mousepad", "xed", "kwrite"):
+        for name in ("gnome-text-editor", "gedit", "kate", "mousepad", "xed", "kwrite", "pluma", "leafpad", "code"):
             if program := shutil.which(name):
                 subprocess.Popen([program, *args])
                 return
         if path is None:
             with tempfile.NamedTemporaryFile(prefix="Monika-", suffix=".txt", delete=False) as draft:
                 path = draft.name
+        if Path(path).suffix.lower() != ".txt":
+            raise OSError("Не найден текстовый редактор.")
         open_default(path)
+
+
+def show_created(path, cancel):
+    """New files contain user-supplied text. Open in an editor, never execute them."""
+    if cancel.is_set():
+        raise InterruptedError
+    try:
+        open_editor(path)
+    except (OSError, ValueError) as exc:
+        return f"Файл сохранён, но открыть его в редакторе не удалось. {exc}"
+    return "Открыла файл в редакторе."
 
 
 def open_calculator():

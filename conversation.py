@@ -12,6 +12,7 @@ from filesystem import FileCommand, file_path, parse_file_command, run_file_comm
 from intents import APPS, FILES, SIMPLE, Intent, Pending, classify
 from natural_phrases import APP_NAMES, BUILTINS, MULTIPLE, PREFIX, TAIL, parse_phrase
 from project_packages import normalize_packages
+from system_apps import show_created
 
 
 @dataclass(frozen=True)
@@ -196,7 +197,8 @@ def _create_text(line, cancel):
         except OSError:
             path.unlink(missing_ok=True)
             raise
-        return Result(Reply(f"Создала файл {path.name}.\n{path}"), resource=str(path))
+        opened = show_created(path, cancel)
+        return Result(Reply(f"Создала файл {path.name}. {opened}\n{path}"), resource=str(path))
     raise FileExistsError("Укажи свободное имя для файла.")
 
 
@@ -341,6 +343,9 @@ def respond(text, cfg, memory, cancel, generating=None, progress=None, confirm=N
     instruction = re.sub(r'"[^"\n]+"|«[^»\n]+»', "…", line)
     if line.startswith(('"', "«")) or EXPLANATION.search(instruction):
         return None
+    website = actions.open_website(line, cancel)
+    if website:
+        return Result(website)
     local = PREFIX.sub("", line)
     result = _timer(TAIL.sub("", local.rstrip(" .!?"))) or _create_text(local, cancel)
     if result:

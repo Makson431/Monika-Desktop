@@ -19,6 +19,7 @@ from settings import Settings
 
 class FilesAndCode(unittest.TestCase):
     def setUp(self):
+        self.editor = self.enterContext(patch("system_apps.open_editor"))
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
@@ -60,6 +61,7 @@ class FilesAndCode(unittest.TestCase):
         self.assertIn("Привет", self.command(f'Прочитай файл "{path}"').text)
         self.command(f'Запиши в файл "{path}": Новый текст')
         self.command(f'Добавь в файл "{path}": Вторая строка')
+        self.editor.assert_called_once_with(path.resolve())
         self.assertEqual(path.read_text("utf-8"), "Новый текст\nВторая строка")
         self.assertIn(path.name, self.command(f'Покажи файлы в папке "{folder}"').text)
         with self.assertRaises(FileExistsError):
@@ -82,6 +84,14 @@ class FilesAndCode(unittest.TestCase):
         self.command(f'Удали файл "{renamed}"')
         self.assertFalse(renamed.exists())
         self.assertEqual(original.read_bytes(), payload)
+
+    def test_editor_failure_preserves_created_file(self):
+        path = self.root / "example.cmd"
+        self.editor.side_effect = OSError("no editor")
+        with patch("system_apps.open_default", side_effect=AssertionError):
+            reply = self.command(f'Создай файл "{path}": hello')
+        self.assertIn("не удалось", reply.text)
+        self.assertEqual(path.read_text("utf8"), "hello")
 
     def test_file_edit_saves_without_review_and_preserves_utf16(self):
         path = self.root / "Текст.txt"
@@ -197,6 +207,7 @@ class FilesAndCode(unittest.TestCase):
         self.assertTrue((self.output / "hello.py").is_file())
         self.assertIn(str(self.output / "hello.py"), reply.text)
         self.assertIn("Не удалось открыть PyCharm", reply.text)
+        self.editor.assert_called_once_with(self.output / "hello.py")
 
     def test_code_creation_tries_next_disk_when_first_is_not_writable(self):
         blocked = self.root / "blocked"
@@ -282,3 +293,4 @@ class FilesAndCode(unittest.TestCase):
         with patch("filesystem.prepare_project", side_effect=setup):
             reply = self.command(f'Запиши в файл "{path}": import pygame')
         self.assertIn("Пакеты готовы: pygame", reply.text)
+        self.editor.assert_called_once_with(path.resolve())

@@ -5,7 +5,7 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from PySide6.QtCore import QRect
 from PySide6.QtGui import QColor, QImage
@@ -38,7 +38,9 @@ class LinuxFiles(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)
             path = directory / ".Тест с пробелом.txt"
-            command(f'Создай файл "{path.as_uri()}": Привет')
+            with patch("system_apps.open_editor") as editor:
+                command(f'Создай файл "{path.as_uri()}": Привет')
+                editor.assert_called_once_with(path.resolve())
             self.assertIn("Привет", command(f"Прочитай файл {path.as_uri()}"))
             (directory / path.name.upper()).touch()
             listed = command(f'Найди файл "*.txt" в "{tmp}"')

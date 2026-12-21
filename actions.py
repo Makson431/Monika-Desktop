@@ -6,7 +6,8 @@ import tempfile
 import threading
 from pathlib import Path
 
-from system_apps import open_default, open_editor, open_calculator
+from system_apps import open_default, open_editor, open_calculator, show_created
+from websites import website_request
 if os.name == "nt":
     from app_search import application
 else:
@@ -69,7 +70,17 @@ ALIASES = {
 
 
 def open_code(path, token, progress, confirm, *, packages=(), edited=False):
+    if token.is_set():
+        raise InterruptedError
     details = []
+    action = "Сохранила изменения" if edited else "Написала код"
+    try:
+        open_pycharm(path)
+        action += " и открыла файл в PyCharm"
+    except OSError as exc:
+        details.append("Не удалось открыть PyCharm: " + str(exc))
+        if not edited:
+            details.append(show_created(path, token))
     if path.suffix.casefold() in {".py", ".pyw"}:
         try:
             environment = prepare_project(path, token, packages=packages, progress=progress,
@@ -81,12 +92,6 @@ def open_code(path, token, progress, confirm, *, packages=(), edited=False):
             details.append("Код сохранён. Установка зависимостей не завершена: " + str(exc))
     if token.is_set():
         raise InterruptedError
-    action = "Сохранила изменения" if edited else "Написала код"
-    try:
-        open_pycharm(path)
-        action += " и открыла файл в PyCharm"
-    except OSError as exc:
-        details.append("Не удалось открыть PyCharm: " + str(exc))
     return Reply("\n\n".join([f"{action}:\n{path}", *details]), Emotion.HAPPY)
 
 
@@ -95,12 +100,29 @@ def save_note(memory, text):
     return Reply("Записала. Заметка доступна в разделе «История и заметки».", Emotion.HAPPY)
 
 
+def open_website(line, token):
+    target = website_request(line)
+    if target is None:
+        return None
+    title, url = target
+    if not url:
+        return Reply("Уточни адрес сайта, например «Открой сайт example.org».")
+    if token.is_set():
+        raise InterruptedError
+    if not webbrowser.open(url, new=2):
+        raise OSError("Не удалось открыть браузер по умолчанию.")
+    return Reply(f"Открыла {title} в браузере.")
+
+
 def run_command(user_text, cfg, memory, cancel=None, generating=None, progress=None, confirm=None):
     # Единственная точка входа — точный пользовательский ввод. Ответ модели сюда не поступает.
     line = command_line(user_text)
     token = cancel if cancel is not None else threading.Event()
     if token.is_set():
         raise InterruptedError
+    website = open_website(line, token)
+    if website:
+        return website
     named = NAMED_PACKAGES.fullmatch(line)
     if named:
         parts = re.split(r"\s+(?:в|для)(?:\s+проект[а]?)?\s+", named[1] or "", maxsplit=1, flags=re.I)

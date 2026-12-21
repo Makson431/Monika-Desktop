@@ -143,7 +143,8 @@ class NativeInterface(unittest.TestCase):
         open_ide.assert_called_once_with(path)
         self.assertIn(str(path), self.ctl.memory.recent()[0][3])
 
-    def test_file_command_writes_from_chat_without_screen_capture_or_confirmation(self):
+    @patch("system_apps.open_editor")
+    def test_file_command_writes_from_chat_without_screen_capture_or_confirmation(self, editor):
         path = Path(self.tmp.name) / "Папка" / "текст.txt"
         self.ctl.set_watching(True)
         with patch.object(self.ctl, "screen_image", side_effect=AssertionError("Снимок не нужен")), patch(
@@ -152,6 +153,7 @@ class NativeInterface(unittest.TestCase):
             self.ctl.send(f'Запиши в файл "{path}": Новый текст')
             self.until(lambda: str(path) in self.ctl.panel.full)
         self.assertEqual(path.read_text("utf-8"), "Новый текст")
+        editor.assert_called_once_with(path.resolve())
         self.assertEqual(self.ctl.state, ONLINE)
 
     def test_package_command_reports_progress_without_capturing_screen(self):
