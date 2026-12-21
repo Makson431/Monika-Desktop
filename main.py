@@ -34,7 +34,7 @@ from memory import Memory
 from movement import State
 from project_packages import stop_installers
 from settings import DATA, ROOT, Settings
-from voice import Player, synthesize
+from voice import Player, synthesize, speech_parts
 
 
 class Assistant(QObject):
@@ -47,6 +47,10 @@ class Assistant(QObject):
         self.pet = Character(self.cfg, self.art, app.primaryScreen())
         self.panel = ReplyPanel(self.cfg)
         self.player = Player(self)
+        self.voice_parts = deque()
+        self.voice_ready = None
+        self.voice_playing = self.voice_pending = False
+        self.drafting = False
         self.recorder = Recorder(self)
         self.whisper = Transcriber()
         self.workers = Workers()
@@ -83,7 +87,7 @@ class Assistant(QObject):
         self.panel.stopAudio.connect(self.interrupt)
         self.panel.hidden.connect(self._panel_hidden)
         self.player.started.connect(self._speaking)
-        self.player.finished.connect(self._spoken)
+        self.player.finished.connect(self._next_speech)
         self.player.failed.connect(lambda msg: self.audio_failed(msg))
         self.recorder.speechEvent.connect(self.stream_event, Qt.ConnectionType.QueuedConnection)
         self.recorder.failed.connect(
@@ -104,7 +108,7 @@ class Assistant(QObject):
         self.open_chat()
         self.status(ONLINE)
         self.report_assets()
-        self.timer.start(17)
+        self.timer.start(34 if self.cfg.economy else 17)
         self.update_tray()
         self.app.aboutToQuit.connect(self.shutdown)
 
@@ -151,6 +155,9 @@ class Assistant(QObject):
         }.get(value)
 
     def interrupt(self):
+        if self.drafting:
+            self.panel.show_answer("")
+            self.drafting = False
         self.cancel.set()
         self.pending = None
         self.resource = ""
@@ -162,6 +169,9 @@ class Assistant(QObject):
         self.wake_since = self.wake_deadline = 0
         self.decoding = self.screen_job = self.private_reply = False
         self.pending_voice.clear()
+        self.voice_parts.clear()
+        self.voice_ready = None
+        self.voice_playing = self.voice_pending = False
         self.recorder.stop(discard=True)
         self.player.stop()
         self.pet.moves.preview = None
@@ -229,6 +239,7 @@ class Assistant(QObject):
     def _chat(self, job):
         # Захватываем экран только для разговора и только в потоке Qt.
         text, memory, token = self.question, self.memory, self.cancel
+        economy = self.cfg.economy
         picture = None
         portal = False
         if self.panel.watching and not text.startswith("/"):
@@ -247,10 +258,11 @@ class Assistant(QObject):
             frame = capture_wayland(token) if portal else picture
             return ask(
                 text,
-                memory.context(),
+                memory.context(2800 if economy else 5000),
                 lambda: self.workers.event.emit(job, "generating", None),
                 token,
-                **({"image": frame} if frame else {}),
+                image=frame, economy=economy,
+                preview=None if frame else lambda draft: self.workers.event.emit(job, "draft", draft),
             )
 
         self.workers.submit("brain", job, token, generate)
@@ -260,6 +272,12 @@ class Assistant(QObject):
             return
         if kind == "generating":
             self.status(GENERATE)
+        elif kind == "draft":
+            if not self.drafting:
+                self.panel.show_answer("")
+                self.panel.copy.hide()
+                self.drafting = True
+            self.panel.stream_text(result)
         elif kind == "progress":
             self.status(GENERATE)
             self.panel.notice_text(str(result))
@@ -279,7 +297,12 @@ class Assistant(QObject):
             self.reply = result
             self.pet.set_mood(result.emotion)
             self.pet.moves.seated = result.pose == "sit"
-            self.panel.show_answer(result.text)
+            if self.drafting:
+                self.panel.stream_text(result.text)
+                self.panel.copy.show()
+                self.drafting = False
+            else:
+                self.panel.show_answer(result.text)
             if not self.screen_job:
                 try:
                     self.memory.turn(self.question, result.text)
@@ -303,9 +326,12 @@ class Assistant(QObject):
                 self.busy = False
                 self.status(ONLINE)
         elif kind == "voice":
-            if result.notice:
-                self.panel.notice_text(result.notice)
-            self.player.play(result, self.cfg.volume)
+            if not self.voice_pending:
+                return
+            self.voice_pending = False
+            self.voice_ready = result
+            if not self.voice_playing:
+                self._next_speech()
         elif kind == "screen":
             self.reply = None
             if self.panel.watching and not self.panel.entry.text().strip():
@@ -336,6 +362,9 @@ class Assistant(QObject):
                 self.heard(*self.pending_voice.popleft())
         elif kind == "error":
             lane, exc = result
+            if lane == "brain" and self.drafting:
+                self.panel.show_answer("")
+                self.drafting = False
             if lane == "voice":
                 self.audio_failed(str(exc))
             else:
@@ -376,18 +405,48 @@ class Assistant(QObject):
         if not self.cfg.tts:
             self._spoken()
             return
+        self.busy = True
+        self.voice_parts = deque([text] if self.cfg.piper_model else speech_parts(text))
+        if not self.voice_parts:
+            self._spoken()
+            return
         self.status(GENERATE)
+        self._prepare_speech()
+
+    def _prepare_speech(self):
+        if not self.voice_parts:
+            return
+        text = self.voice_parts.popleft()
+        self.voice_pending = True
         rate, model, token = self.cfg.rate, self.cfg.piper_model, self.cancel
         private = self.screen_job or self.private_reply
-        self.workers.submit("voice", job, token, lambda: synthesize(
+        self.workers.submit("voice", self.generation, token, lambda: synthesize(
             text, rate, model, token, local_only=private
         ))
+
+    def _next_speech(self):
+        self.voice_playing = False
+        if self.voice_ready is None:
+            if self.voice_pending:
+                self.status(GENERATE)
+            else:
+                self._spoken()
+            return
+        speech, self.voice_ready = self.voice_ready, None
+        if speech.notice:
+            self.panel.notice_text(speech.notice)
+        self.voice_playing = True
+        self.player.play(speech, self.cfg.volume)
+        # At most one extra phrase is buffered, including on slow audio devices.
+        if self.voice_playing:
+            self._prepare_speech()
 
     def _speaking(self):
         self.pet.moves.preview = None
         self.status(SPEAK)
 
     def _spoken(self):
+        self.voice_playing = False
         self.busy = self.screen_job = self.private_reply = False
         self.status(ONLINE)
         if (self.pending and self.pending.field != "confirm" and self.voice_turn and self.cfg.wake_enabled
@@ -404,6 +463,10 @@ class Assistant(QObject):
                 )
 
     def audio_failed(self, message):
+        self.voice_parts.clear()
+        self.voice_ready = None
+        self.voice_playing = self.voice_pending = False
+        self.player.stop()
         self._spoken()
         self.panel.notice_text(
             "Ответ доступен в тексте. Ошибка озвучки: " + message[:155]
@@ -572,6 +635,7 @@ class Assistant(QObject):
             self.interrupt()
         cfg.save()
         self.pet.cfg = self.panel.cfg = self.cfg = cfg
+        self.timer.setInterval(34 if cfg.economy else 17)
         if art:
             self.pet.anim = Animator(art)
             self.art = art

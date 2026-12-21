@@ -317,10 +317,47 @@ class NativeInterface(unittest.TestCase):
         self.assertGreater(ctl.wake_deadline, time.monotonic())
         ctl.cfg.wake_enabled = False
 
+    def test_speech_prefetch_is_bounded_and_cancelled(self):
+        ctl = self.ctl
+        ctl.cfg.tts = True
+        ctl.private_reply = True
+        with patch("main.synthesize") as synth, patch.object(ctl.player, "play") as play:
+            synth.return_value.notice = ""
+            ctl._read_answer(ctl.generation, "Раз. Два! Три. Четыре.")
+            self.until(lambda: ctl.voice_ready is not None)
+            self.assertEqual(play.call_count, 1)
+            self.assertEqual([c.args[0] for c in synth.call_args_list], ["Раз.", "Два!"])
+            ctl.player.finished.emit()
+            self.until(lambda: ctl.voice_ready is not None)
+            self.assertEqual(play.call_count, 2)
+            self.assertEqual(synth.call_count, 3)
+            self.assertTrue(all(c.kwargs["local_only"] for c in synth.call_args_list))
+            old = ctl.generation
+            ctl.interrupt()
+            ctl._event(old, "voice", synth.return_value)
+            self.assertFalse(ctl.voice_parts)
+            self.assertIsNone(ctl.voice_ready)
+            self.assertEqual(play.call_count, 2)
+
+    def test_draft_is_replaced_and_never_saved_or_spoken(self):
+        ctl = self.ctl
+        with patch("main.synthesize") as speak:
+            ctl._event(ctl.generation, "draft", "Первый")
+            ctl._event(ctl.generation, "draft", "Первый ответ")
+            self.assertEqual(ctl.panel.reply.toPlainText(), "Первый ответ")
+            self.assertFalse(ctl.memory.recent())
+            speak.assert_not_called()
+            ctl._event(ctl.generation, "brain", Reply("Готово"))
+            self.assertEqual(ctl.panel.reply.toPlainText(), "Готово")
+            self.assertEqual(len(ctl.memory.recent()), 1)
+            ctl._event(ctl.generation, "draft", "Новый")
+            ctl.interrupt()
+            self.assertFalse(ctl.panel.full)
+
     def test_old_worker_cannot_overwrite_new_turn(self):
         started, release = threading.Event(), threading.Event()
 
-        def wait(*args):
+        def wait(*args, **kwargs):
             started.set()
             release.wait(2)
             return Reply("Устаревший ответ")

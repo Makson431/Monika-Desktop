@@ -101,6 +101,7 @@ class Preferences(Window):
         audio = add_page("Голос")
         visual = add_page("Внешний вид")
         self.check(general, "motion", "Самостоятельное движение")
+        self.check(general, "economy", "Экономный режим · лёгкая модель для чата и 30 кадров/с")
         self.file(
             general, "music", "Музыка", "Аудиофайлы (*.mp3 *.wav *.flac *.ogg *.m4a)"
         )

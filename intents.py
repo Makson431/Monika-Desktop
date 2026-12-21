@@ -7,7 +7,7 @@ from dataclasses import dataclass
 import httpx
 
 from jobs import cancellable
-from settings import MODEL, OLLAMA
+from settings import OLLAMA, chat_model
 
 
 @dataclass(frozen=True)
@@ -123,10 +123,10 @@ def parse_intent(raw, text):
     return Intent(action, subject, _path_literal(path, text), _path_literal(target, text))
 
 
-async def _classify(text):
+async def _classify(text, economy):
     # Направляем только текущий ввод. История, скриншоты, заметки и ответы ИИ сюда не попадают.
     payload = {
-        "model": MODEL, "stream": False, "format": SCHEMA,
+        "model": await chat_model(economy), "stream": False, "format": SCHEMA,
         "messages": [{"role": "system", "content": PROMPT}, {"role": "user", "content": text}],
         "options": {"temperature": 0, "num_predict": 512, "num_ctx": 4096},
     }
@@ -140,11 +140,11 @@ async def _classify(text):
     return parse_intent(packet["message"]["content"], text)
 
 
-def classify(text, cancel):
+def classify(text, cancel, economy=False):
     if cancel.is_set():
         raise InterruptedError
     try:
-        result = asyncio.run(cancellable(_classify(text), cancel))
+        result = asyncio.run(cancellable(_classify(text, economy), cancel))
     except (httpx.HTTPError, ValueError, TypeError, AttributeError, KeyError, RecursionError):
         # При сбое распознавания остаётся обычный диалог, без действий на компьютере.
         result = None

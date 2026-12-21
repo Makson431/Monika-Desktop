@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 import httpx
 
-from brain import InvalidReply, ask
+from brain import InvalidReply, ask, draft_text
 from file_editor import Document, create_python_file, generate_file, validate_python
 
 
@@ -112,6 +112,14 @@ class GeneratedCode(unittest.TestCase):
             create_python_file("тест", self.cancel)
         self.assertEqual(len(self.requests), 1)
         self.assertFalse(self.output.exists())
+
+    def test_streaming_fragment_uses_only_decodable_text(self):
+        prefix = '{"animation":"IDLE","emotion":"calm","pose":"stand","text":"'
+        self.assertEqual(draft_text(prefix + 'Привет, \\"мир\\"'), 'Привет, "мир"')
+        self.assertEqual(draft_text(prefix + 'ок\\u041'), '')
+        self.assertEqual(draft_text(prefix + '\\ud800'), '')
+        self.assertEqual(draft_text('{"text":"Готово","pose":'), 'Готово')
+        self.assertEqual(draft_text(prefix + 'Ответ: ~~~python'), 'Ответ:')
 
     def test_chat_checks_each_python_block_and_retries_bad_json(self):
         question = "Покажи два примера"

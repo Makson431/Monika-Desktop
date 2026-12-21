@@ -1,4 +1,5 @@
 import json
+import asyncio
 import tempfile
 import threading
 import unittest
@@ -12,7 +13,7 @@ from conversation import respond
 from file_editor import CreatedCode
 from intents import Intent, Pending, parse_intent
 from memory import Memory
-from settings import Settings
+from settings import Settings, MODEL, chat_model
 
 
 def payload(action="chat", subject="", path="", target="", **extra):
@@ -36,6 +37,8 @@ class Conversation(unittest.TestCase):
         calls = []
 
         def receive(request):
+            if request.url.path == "/api/tags":
+                return httpx.Response(200, json={"models": []})
             calls.append(json.loads(request.content))
             if before_reply:
                 before_reply()
@@ -105,8 +108,18 @@ class Conversation(unittest.TestCase):
             self.send("Надо немного посчитать")
         calc.assert_not_called()
 
+    def test_economy_uses_an_installed_model_only(self):
+        with patch("settings._model_cache", (0.0, MODEL)), patch("httpx.AsyncClient.get") as get:
+            get.return_value = httpx.Response(200, request=httpx.Request("GET", "http://localhost/api/tags"),
+                                              json={"models": [{"name": "qwen3:4b-instruct"}]})
+            self.assertEqual(asyncio.run(chat_model(True)), "qwen3:4b-instruct")
+            self.assertEqual(asyncio.run(chat_model(True)), "qwen3:4b-instruct")
+            self.assertEqual(asyncio.run(chat_model(False)), MODEL)
+            get.assert_called_once()
+
     def test_simple_requests_work_offline(self):
         with patch("conversation.classify", side_effect=AssertionError), patch("actions.open_calculator") as calc:
+            self.assertIsNone(self.send("Чем отличается стих от прозы?"))
             self.assertIn("Сейчас", self.send("Не подскажешь, сколько сейчас времени?").reply.text)
             self.assertIn("обычной фразой", self.send("/калькулятор").reply.text)
             self.send("Мне нужен калькулятор")

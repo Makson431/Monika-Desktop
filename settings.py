@@ -2,6 +2,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 
@@ -18,6 +19,29 @@ DATA = data_home / "MonikaDesktop"
 MODEL = "qwen2.5:7b"
 OLLAMA = "http://localhost:11434"
 EDGE_VOICE = "ru-RU-SvetlanaNeural"
+LIGHT_MODELS = ("qwen2.5:1.5b", "qwen2.5:3b", "qwen3:4b-instruct")
+_model_cache = (0.0, MODEL)
+
+
+async def chat_model(economy):
+    """Keep the classifier and chat on the same installed model. Never pull weights."""
+    global _model_cache
+    if not economy:
+        return MODEL
+    if time.monotonic() < _model_cache[0]:
+        return _model_cache[1]
+    import httpx
+
+    try:
+        async with httpx.AsyncClient(base_url=OLLAMA, timeout=1.5, trust_env=False) as client:
+            response = await client.get("/api/tags")
+            response.raise_for_status()
+            names = {item["name"] for item in response.json()["models"]}
+    except (httpx.HTTPError, ValueError, KeyError, TypeError):
+        return MODEL
+    selected = next((name for name in LIGHT_MODELS if name in names), MODEL)
+    _model_cache = (time.monotonic() + 90, selected)
+    return selected
 
 
 @dataclass
@@ -35,6 +59,7 @@ class Settings:
     assets: str = ""
     piper_model: str = ""
     music: str = ""
+    economy: bool = True
 
     @property
     def assets_path(self):

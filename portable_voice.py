@@ -1,5 +1,6 @@
 """Offline inference for the bundled Russian XTTS profile on CPU."""
 from functools import lru_cache
+from collections import OrderedDict
 import os
 import re
 import textwrap
@@ -11,7 +12,8 @@ def _sample(logits, seen, rng):
     # Same repetition penalty, temperature and nucleus sampling as the XTTS profile.
     scores = logits.ravel().copy()
     scores[seen] = np.where(scores[seen] < 0, scores[seen] * 10, scores[seen] / 10)
-    best = np.argsort(scores)[-50:][::-1]
+    best = np.argpartition(scores, -50)[-50:]
+    best = best[np.argsort(scores[best])[::-1]]
     weights = np.exp((scores[best] - scores[best[0]]) / 0.62)
     cutoff = np.searchsorted(weights.cumsum(), 0.85 * weights.sum()) + 1
     weights = weights[:cutoff]
@@ -24,7 +26,9 @@ class RussianVoice:
         from tokenizers import Tokenizer
 
         options = ort.SessionOptions()
-        options.intra_op_num_threads = min(4, os.cpu_count() or 1)
+        # Leave CPU time for the desktop, audio output and speech recognition.
+        options.intra_op_num_threads = min(4, max(1, (os.cpu_count() or 1) // 2))
+        options.inter_op_num_threads = 1
         options.add_session_config_entry("session.intra_op.allow_spinning", "0")
         self.gpt = ort.InferenceSession(str(directory / "voice.onnx"), options, providers=["CPUExecutionProvider"])
         self.decoder = ort.InferenceSession(str(directory / "decoder.onnx"), options, providers=["CPUExecutionProvider"])
@@ -37,6 +41,7 @@ class RussianVoice:
             self.audio_position = arrays["audio_position"]
             self.start, self.stop, self.bos, self.eos = arrays["tokens"]
         self.cache_names = [entry.name for entry in self.gpt.get_inputs()[2:]]
+        self.recent = OrderedDict()
 
     def _phrase(self, ids, speed, cancel):
         text = self.text[ids] + self.text_position[:len(ids)]
@@ -79,6 +84,12 @@ class RussianVoice:
     def speak(self, text, rate, cancel):
         from num2words import num2words
 
+        if cancel.is_set():
+            raise InterruptedError
+        key = (text, rate)
+        if key in self.recent:
+            self.recent.move_to_end(key)
+            return self.recent[key]
         text = re.sub(r"(?<!\d)\d{1,12}(?!\d)", lambda m: num2words(int(m[0]), lang="ru"), text)
         parts = []
         for paragraph in re.split(r"(?<=[.!?…])\s+|[\r\n]+", text.lower()):
@@ -95,7 +106,13 @@ class RussianVoice:
         if not np.all(np.isfinite(pcm)):
             raise ValueError("Ошибка синтеза голоса Моники.")
         pcm *= min(1.0, 0.97 / max(0.001, float(np.max(np.abs(pcm)))))
-        return (pcm * 32767).astype("<i2")
+        result = (pcm * 32767).astype("<i2")
+        if len(key[0]) <= 145 and result.nbytes <= 384000 and not cancel.is_set():
+            # One voice worker. Keep at most 4.4 MiB of recent clips, in RAM only.
+            self.recent[key] = result
+            if len(self.recent) > 12:
+                self.recent.popitem(last=False)
+        return result
 
 
 @lru_cache(maxsize=1)

@@ -58,6 +58,15 @@ class SynthesisTests(unittest.TestCase):
         self.reserve.assert_not_called()
         self.edge.assert_not_called()
 
+    def test_speech_parts_preserve_words_and_limit_long_sentences(self):
+        text = "Привет! " + "слово " * 85 + "конец."
+        parts = list(voice.speech_parts(text))
+        self.assertEqual(parts[0], "Привет!")
+        self.assertEqual(" ".join(parts), text)
+        self.assertTrue(all(0 < len(s) <= 145 for s in parts))
+        sentence = "Для начала давай посмотрим, какие приложения уже установлены на компьютере."
+        self.assertEqual(next(voice.speech_parts(sentence)), "Для начала давай посмотрим,")
+
     def test_missing_piper_stays_offline(self):
         speech = voice.synthesize("Личный ответ", 0, "no-such-model.onnx", self.cancel)
         self.assertIn("Piper", speech.notice)

@@ -381,6 +381,16 @@ class ReplyPanel(QWidget):
         self.progress = 0.0
         self._type(1 if self.cfg.glitches else len(text))
 
+    def stream_text(self, text):
+        if text == self.full:
+            return
+        if not text.startswith(self.full):
+            self.reply.clear()
+            self.count = 0
+        self.full = text
+        self._type(len(text))
+        self.contentChanged.emit()
+
     def _type(self, n):
         end = min(len(self.full), self.count + n)
         if end <= self.count:

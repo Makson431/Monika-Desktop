@@ -365,7 +365,11 @@ def respond(text, cfg, memory, cancel, generating=None, progress=None, confirm=N
         elif app := re.fullmatch(r"(?:открой|запусти)\s+(?:мне\s+)?(?:программу\s+)?(?!файл\b|папку\b)([\w][\w .+#-]{0,79})[!?]?", line, re.I):
             intent = Intent("open_app", app[1].rstrip(" ."))
         else:
-            intent = classify(line, cancel)
+            if re.match(r"^(?:кто|почему|зачем|когда появились|чем отличается|что думаешь|"
+                        r"что ты думаешь|расскажи|объясни|посоветуй|придумай|сочини|"
+                        r"как дела|мне интересно|давай поговорим)\b", local, re.I):
+                return None
+            intent = classify(line, cancel, cfg.economy)
     if intent is None:
         return None
     if resource and not intent.path and intent.action in ("read", "edit", "packages", "open", "append"):

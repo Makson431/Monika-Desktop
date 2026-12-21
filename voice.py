@@ -258,6 +258,28 @@ def online_audio(text, rate, cancel):
                 raise InterruptedError from exc
 
 
+def speech_parts(text):
+    """Start long replies at a natural pause, then buffer one sentence at a time."""
+    first = True
+    for line in re.split(r"(?<=[.!?…])\s+|[\r\n]+", text.strip()):
+        if not re.search(r"\w", line):
+            continue
+        if first and len(line) > 65:
+            pause = re.search(r"^.{20,60}?[,:;—]\s+", line)
+            if pause and len(line) - pause.end() >= 15:
+                yield line[:pause.end()].rstrip()
+                line = line[pause.end():]
+        first = False
+        while len(line) > 145:
+            cut = line.rfind(" ", 0, 146)
+            if cut < 1:
+                cut = 145
+            yield line[:cut]
+            line = line[cut:].lstrip()
+        if line:
+            yield line
+
+
 def synthesize(text, rate, model_path, cancel: threading.Event, *, local_only=False):
     if cancel.is_set():
         raise InterruptedError
