@@ -21,7 +21,7 @@ from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer, QMediaDevices
 
 from jobs import cancellable
 from settings import EDGE_VOICE
-from voice_pack import voice_directory
+from voice_pack import VoiceLoading, voice_directory
 
 
 @dataclass
@@ -266,6 +266,8 @@ def online_audio(text, rate, cancel):
 
 def speech_parts(text):
     """Start long replies at a natural pause, then buffer one sentence at a time."""
+    from snippets import for_voice
+    text = for_voice(text)
     first = True
     for line in re.split(r"(?<=[.!?…])\s+|[\r\n]+", text.strip()):
         if not re.search(r"\w", line):
@@ -298,10 +300,14 @@ def synthesize(text, rate, model_path, cancel: threading.Event, *, local_only=Fa
 
     choices = []
     failed = []
+    loading = False
     if model_path:
         choices.append(("Piper", lambda: piper_audio(text, rate, model_path, cancel)))
     try:
         directory = voice_directory(cancel, download=not model_path)
+    except VoiceLoading:
+        directory = None
+        loading = True
     except InterruptedError:
         raise
     except Exception:
@@ -316,7 +322,7 @@ def synthesize(text, rate, model_path, cancel: threading.Event, *, local_only=Fa
         files = None
     if files:
         choices.append(("локальный голос", lambda: reference_audio(text, rate, files, cancel)))
-    offline = bool(choices or local_only or failed)
+    offline = bool(choices or local_only or failed or loading)
     edge = ("Edge TTS", lambda: online_audio(text, rate, cancel))
     retry_later = time.monotonic() < _edge_retry_at
     if not offline and not retry_later:
@@ -341,7 +347,9 @@ def synthesize(text, rate, model_path, cancel: threading.Event, *, local_only=Fa
             continue
         if cancel.is_set():
             raise InterruptedError
-        if not failed and name == "eSpeak NG":
+        if loading:
+            speech.notice = f"Загружаю основной голос. Пока использую {name}."
+        elif not failed and name == "eSpeak NG":
             speech.notice = "Голос Моники недоступен. Используется eSpeak NG."
         if failed:
             speech.notice = f"Недоступен {failed[0]}. Для ответа используется {name}."

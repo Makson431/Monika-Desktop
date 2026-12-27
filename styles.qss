@@ -48,3 +48,27 @@ QSlider::sub-page:horizontal { background: #00B55C; }
 QSlider::handle:horizontal { background: #79FFAA; width: 14px; margin: -5px 0; border-radius: 6px; }
 QToolTip { color: #CCF4D6; padding: 5px; border: 1px solid #477452; }
 
+QPlainTextEdit#codeView { font-family: "Consolas", "DejaVu Sans Mono", monospace; font-size: 13px; background: #050805; padding: 10px; }
+QPushButton#mic:pressed { background: #007A38; border-color: #39FF14; }
+QListWidget#alarms::item { padding: 8px; border-bottom: 1px solid #1A3525; }
+QListWidget#alarms::item:selected { background: #144B2B; color: #E8FFEE; border-left: 3px solid #00FF66; }
+QListWidget#alarms::item:hover:!selected { background: #11251A; }
+QSpinBox { min-width: 76px; }
+QPushButton#icon, QPushButton#mic { padding: 1px; }
+QPushButton#send { padding: 1px; }
+QPushButton#small:hover { border-color: #00FF66; }
+QScrollArea, QWidget#settingsPage { border: none; background: #0D120F; }
+QScrollArea:focus { outline: none; }
+QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: transparent; }
+QScrollBar:horizontal { height: 7px; background: #0D120F; }
+QScrollBar::handle:horizontal { background: #3C6347; border-radius: 3px; min-width: 24px; }
+QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal { width: 0; }
+QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal { background: transparent; }
+QTabWidget::tab-bar { left: 3px; }
+QPushButton#primary:pressed { background: #20CE65; }
+QWidget#settingsPage QLineEdit { padding: 6px; }
+QWidget#settingsPage QComboBox QAbstractItemView { background: #0D120F; selection-background-color: #007A38; }
+QWidget#settingsPage QComboBox QAbstractItemView::item { min-height: 23px; }
+QWidget#settingsPage QComboBox QAbstractItemView::item:selected { background: #007A38; }
+QWidget#settingsPage QComboBox QAbstractItemView::item:hover { background: #174D2D; }
+QWidget#settingsPage QComboBox QAbstractItemView::item:disabled { color: #647D6D; }

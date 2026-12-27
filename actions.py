@@ -17,7 +17,7 @@ from brain import Reply
 from emotions import Emotion
 from file_editor import create_python_file
 from filesystem import file_path, parse_file_command, run_file_command
-from ide import open_pycharm
+from ide import EDITORS, open_pycharm, open_vscode
 from project_packages import normalize_packages, prepare_project
 
 APP_REQUEST = re.compile(
@@ -70,17 +70,17 @@ ALIASES = {
 }
 
 
-def open_code(path, token, progress, confirm, *, packages=(), edited=False):
+def open_code(path, token, progress, confirm, *, packages=(), edited=False, editor="pycharm"):
     if token.is_set():
         raise InterruptedError
     details = []
     action = "Сохранила изменения" if edited else "Написала код"
     try:
-        open_pycharm(path)
-        action += " и открыла файл в PyCharm"
+        (open_vscode if editor == "vscode" else open_pycharm)(path)
+        action += " и открыла файл в " + EDITORS[editor]
     except OSError as exc:
-        details.append("Не удалось открыть PyCharm: " + str(exc))
-        if not edited:
+        details.append(f"Не удалось открыть {EDITORS[editor]}: {exc}")
+        if not edited and editor == "pycharm":
             details.append(show_created(path, token))
     if path.suffix.casefold() in {".py", ".pyw"}:
         try:

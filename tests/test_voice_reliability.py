@@ -67,6 +67,18 @@ class SynthesisTests(unittest.TestCase):
         sentence = "Для начала давай посмотрим, какие приложения уже установлены на компьютере."
         self.assertEqual(next(voice.speech_parts(sentence)), "Для начала давай посмотрим,")
 
+    def test_cold_start_uses_local_reserve_and_skips_markdown_code(self):
+        from voice_pack import VoiceLoading
+        self.pack.side_effect = VoiceLoading()
+        speech = voice.synthesize("Пробная фраза", 0, "", self.cancel)
+        self.assertIn("Загружаю", speech.notice)
+        self.assertEqual(speech.wave, self.sample.wave)
+        self.edge.assert_not_called()
+        text = "Пример.\n~~~python\nprint('private')\n~~~\nГотово."
+        parts = " ".join(voice.speech_parts(text))
+        self.assertNotIn("private", parts)
+        self.assertIn("Готово", parts)
+
     def test_missing_piper_stays_offline(self):
         speech = voice.synthesize("Личный ответ", 0, "no-such-model.onnx", self.cancel)
         self.assertIn("Piper", speech.notice)

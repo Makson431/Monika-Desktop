@@ -397,6 +397,139 @@ class NativeInterface(unittest.TestCase):
             self.until(lambda: self.ctl.panel.full.startswith("Сейчас"))
         self.assertEqual(len(self.ctl.memory.recent()), 1)
 
+    def test_vscode_visible_review_interruption_and_acceptance(self):
+        from project_packages import ProjectEnvironment
+        from PySide6.QtWidgets import QPlainTextEdit
+
+        ctl = self.ctl
+        ctl.cfg.code_directory = self.tmp.name
+        path = Path(self.tmp.name) / "app.py"
+        with patch("file_editor._generate_python", return_value=("app.py", "print(42)", ())), patch(
+            "actions.open_vscode"
+        ) as launch, patch("actions.prepare_project", return_value=ProjectEnvironment(path.parent, None)):
+            ctl.send("Напиши в VS Code код для расчёта")
+            self.until(lambda: ctl.review_dialog is not None)
+            self.assertEqual(ctl.review_dialog.findChild(QPlainTextEdit).toPlainText(), "print(42)")
+            self.assertFalse(path.exists())
+            ctl.interrupt()
+            self.assertIsNone(ctl.review_dialog)
+            self.assertFalse(path.exists())
+            launch.assert_not_called()
+            ctl.send("Напиши программу расчёта в VS Code")
+            self.until(lambda: ctl.review_dialog is not None)
+            ctl.review_dialog.accept()
+            self.until(lambda: not ctl.busy)
+            self.assertEqual(path.read_text("utf-8"), "print(42)")
+            self.assertEqual(ctl.resource_editor, "vscode")
+            launch.assert_called_once_with(path)
+
+    def test_hold_to_speak_works_without_wake_and_preserves_a_draft(self):
+        from PySide6.QtTest import QTest
+        from PySide6.QtCore import Qt
+        from interface import LISTEN
+        import numpy as np
+
+        ctl = self.ctl
+        panel = ctl.panel
+        self.enterContext(patch.object(ctl, "microphone_allowed", return_value=True))
+        with patch.object(ctl.recorder, "start") as start, patch.object(
+            ctl.recorder, "stop", return_value=np.ones(10000)
+        ), patch.object(ctl.whisper, "manual", return_value=("Который час", "")) as recognize:
+            ctl.listen(time.monotonic())
+            start.assert_not_called()
+            QTest.mousePress(panel.mic, Qt.MouseButton.LeftButton)
+            start.assert_called_once_with(True, "", streaming=False)
+            self.assertEqual(ctl.state, LISTEN)
+            self.assertTrue(ctl.holding)
+            QTest.mouseRelease(panel.mic, Qt.MouseButton.LeftButton)
+            self.until(lambda: "Сейчас" in panel.full)
+            self.assertFalse(ctl.cfg.wake_enabled)
+            self.assertFalse(ctl.holding)
+            panel.entry.setText("Черновик")
+            QTest.keyPress(panel.entry, Qt.Key.Key_Space, Qt.KeyboardModifier.ControlModifier)
+            QTest.keyRelease(panel.entry, Qt.Key.Key_Space, Qt.KeyboardModifier.ControlModifier)
+            self.until(lambda: panel.entry.text() == "Черновик Который час")
+            self.assertEqual(len(ctl.memory.recent()), 1)
+            QTest.mousePress(panel.mic, Qt.MouseButton.LeftButton)
+            QTest.keyClick(panel.entry, Qt.Key.Key_Escape)
+            QTest.mouseRelease(panel.mic, Qt.MouseButton.LeftButton)
+            self.assertEqual(recognize.call_count, 2)
+            self.assertFalse(ctl.busy)
+            self.assertIsNone(panel.hold_source)
+
+    def test_muted_microphone_blocks_manual_and_background_recording(self):
+        ctl = self.ctl
+        ctl.cfg.microphone_muted = ctl.cfg.wake_enabled = True
+        with patch.object(ctl.recorder, "start") as start:
+            ctl.begin_hold()
+            ctl.listen(time.monotonic())
+            start.assert_not_called()
+
+    def test_timers_chat_management_and_noninterrupting_alert(self):
+        ctl = self.ctl
+        ctl.send("Напомни через минуту проверить сборку")
+        self.until(lambda: bool(ctl.alarms.items))
+        self.assertIn("проверить сборку", ctl.panel.full)
+        self.assertTrue(ctl.alarm_tick.isActive())
+        dialog = Journal(ctl.memory, ctl.panel, ctl.alarms, ctl.alarm_action, 2)
+        self.addCleanup(dialog.deleteLater)
+        page = dialog.timers
+        page.pause.click()
+        self.assertIsNone(ctl.alarms.next_due)
+        self.assertFalse(ctl.alarm_tick.isActive())
+        page.extend.click()
+        self.assertGreater(ctl.alarms.items[0].paused, 350)
+        page.pause.click()
+        previous = ctl.panel.full
+        ctl.busy = True
+        with patch("time.time", return_value=ctl.alarms.next_due + 1), patch.object(
+            ctl.tray, "showMessage"
+        ) as balloon, patch.object(ctl, "_read_answer") as speak, patch.object(ctl.app, "beep"):
+            ctl.check_alarms()
+            balloon.assert_called_once()
+            speak.assert_not_called()
+        self.assertTrue(ctl.busy)
+        self.assertFalse(ctl.alarms.items)
+        self.assertEqual(ctl.panel.full, previous)
+
+    def test_temporary_chat_uses_only_session_context_and_no_database(self):
+        from dataclasses import replace
+        ctl = self.ctl
+        ctl.memory.turn("Прошлый диалог", "Из истории")
+        with patch.object(Settings, "save"), patch("main.respond", return_value=None), patch(
+            "main.ask", return_value=Reply("Тестовый ответ")
+        ) as ask:
+            ctl.apply_settings(replace(ctl.cfg, temporary=True))
+            ctl.send("Первый вопрос")
+            self.until(lambda: len(ctl.temporary_turns) == 1)
+            self.assertEqual(ask.call_args.args[1], [])
+            ctl.send("Продолжи")
+            self.until(lambda: len(ctl.temporary_turns) == 2)
+            self.assertEqual(ask.call_args.args[1][0]["content"], "Первый вопрос")
+            self.assertEqual(len(ctl.memory.recent()), 1)
+            ctl.apply_settings(replace(ctl.cfg, temporary=False))
+            self.assertFalse(ctl.temporary_turns)
+            self.assertFalse(ctl.panel.full)
+
+    def test_confirmation_buttons_expire_and_code_copy_preserves_whitespace(self):
+        ctl = self.ctl
+        target = Path(self.tmp.name) / "existing.txt"
+        target.write_text("before", encoding="utf-8")
+        ctl.send(f'Запиши в файл "{target}": after')
+        self.until(lambda: ctl.pending is not None)
+        self.assertTrue(ctl.panel.approve.isVisible())
+        ctl.context_until = 0
+        ctl.panel.approve.click()
+        self.assertEqual(target.read_text("utf-8"), "before")
+        ctl.send(f'Запиши в файл "{target}": after')
+        self.until(lambda: ctl.pending is not None)
+        ctl.panel.approve.click()
+        self.until(lambda: not ctl.busy)
+        self.assertEqual(target.read_text("utf-8"), "after")
+        ctl.panel.show_answer("Пример\n~~~python\nif True:\n    print(1)\n~~~")
+        ctl.panel.copy_code.click()
+        self.assertEqual(ctl.app.clipboard().text(), "if True:\n    print(1)\n")
+
     def test_permission_gate_settings_and_menu(self):
         with self.assertRaises(PermissionError):
             self.ctl.recorder.start(False)

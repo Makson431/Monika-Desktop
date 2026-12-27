@@ -10,8 +10,9 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import httpx
-from PySide6.QtCore import QIODevice, QSaveFile
-from PySide6.QtWidgets import QDialogButtonBox, QPlainTextEdit, QLabel
+from PySide6.QtCore import QIODevice, QSaveFile, Qt
+from PySide6.QtGui import QSyntaxHighlighter, QColor
+from PySide6.QtWidgets import QDialogButtonBox, QPlainTextEdit, QLabel, QTabWidget
 
 from dialogs import Window
 from brain import ConnectionLost, GenerationError, InvalidReply, run_generation, validate_python
@@ -207,20 +208,29 @@ async def _generate_python(task, *, repair=None):
     return filename, result["content"], packages
 
 
-def create_python_file(task, cancel, generating=None):
+def create_python_file(task, cancel, generating=None, *, preview=None, directory=""):
     check_cancelled(cancel)
     if generating:
         generating()
     filename, content, packages = run_generation(cancel, _generate_python, task)
     check_cancelled(cancel)
     failure = None
-    for folder in code_folders():
+    folders = [Path(directory).expanduser()] if directory else code_folders()
+    for folder in folders:
+        if not folder.is_absolute():
+            raise ValueError("Выбери полный путь к папке для новых программ.")
         check_cancelled(cancel)
         try:
-            folder.mkdir(parents=True, exist_ok=True)
             for index in range(1, 10001):
                 path = folder / (filename if index == 1 else f"{Path(filename).stem}_{index}.py")
                 check_cancelled(cancel)
+                if path.exists() or path.is_symlink():
+                    continue
+                if preview:
+                    if not preview(Document(path, None, "utf-8", ""), content):
+                        return None
+                    check_cancelled(cancel)
+                folder.mkdir(parents=True, exist_ok=True)
                 stream = None
                 try:
                     stream = path.open("x", encoding="utf-8", newline="\n")
@@ -236,26 +246,67 @@ def create_python_file(task, cancel, generating=None):
         except InterruptedError:
             raise
         except OSError as exc:
+            if directory:
+                raise OSError(f"Не удалось сохранить код в выбранную папку {folder}. {exc}") from exc
             failure = exc
     raise OSError("Не удалось сохранить код на диске со свободным местом.") from failure
 
 
+class DiffColors(QSyntaxHighlighter):
+    def highlightBlock(self, text):
+        color = {"+": "#74F59C", "-": "#FF999B", "@": "#78CBC0"}.get(text[:1])
+        if color:
+            self.setFormat(0, len(text), QColor(color))
+
+
+class CodeReview(Window):
+    def __init__(self, parent, doc, content):
+        new = doc.before is None
+        super().__init__("Новая программа" if new else "Изменения файла", parent)
+        path = QLabel()
+        path.setTextFormat(Qt.TextFormat.PlainText)
+        path.setText(str(doc.path))
+        path.setWordWrap(True)
+        path.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.page.addWidget(path)
+        tabs = QTabWidget()
+        self.page.addWidget(tabs, 1)
+
+        def tab(title, source):
+            view = QPlainTextEdit()
+            view.setObjectName("codeView")
+            view.setReadOnly(True)
+            view.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
+            view.setPlainText(source)
+            tabs.addTab(view, title)
+            return view
+
+        if not new:
+            diff = "\n".join(difflib.unified_diff(
+                doc.text.splitlines(), content.splitlines(), "До", "После", lineterm=""))
+            changes = tab("Разница", diff or "Изменились только окончания строк.")
+            self.colors = DiffColors(changes.document())
+        tab("Код" if new else "После правки", content)
+        if not new:
+            tab("До правки", doc.text)
+        info = QLabel("Проверь код перед сохранением. Моника не запускает программу.")
+        info.setObjectName("hint")
+        info.setWordWrap(True)
+        self.page.addWidget(info)
+        buttons = QDialogButtonBox()
+        cancel = buttons.addButton("Отмена", QDialogButtonBox.ButtonRole.RejectRole)
+        save = buttons.addButton("Создать файл" if new else "Сохранить", QDialogButtonBox.ButtonRole.AcceptRole)
+        save.setObjectName("primary")
+        save.setAutoDefault(False)
+        cancel.setDefault(True)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        self.page.addWidget(buttons)
+        self.resize(740, 540)
+
+
 def review(parent, doc, content):
-    dialog = Window("Изменения файла", parent)
-    dialog.page.addWidget(QLabel(str(doc.path)))
-    changes = QPlainTextEdit()
-    changes.setReadOnly(True)
-    changes.setPlainText("\n".join(difflib.unified_diff(
-        doc.text.splitlines(), content.splitlines(), "До", "После", lineterm="")) or
-        "Изменились только окончания строк.")
-    dialog.page.addWidget(changes)
-    buttons = QDialogButtonBox()
-    buttons.addButton("Сохранить", QDialogButtonBox.ButtonRole.AcceptRole)
-    buttons.addButton("Отмена", QDialogButtonBox.ButtonRole.RejectRole)
-    buttons.accepted.connect(dialog.accept)
-    buttons.rejected.connect(dialog.reject)
-    dialog.page.addWidget(buttons)
-    dialog.resize(740, 540)
+    dialog = CodeReview(parent, doc, content)
     accepted = bool(dialog.exec())
     dialog.deleteLater()
     return accepted

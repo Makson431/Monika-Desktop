@@ -51,7 +51,10 @@ class Settings:
     rate: int = 0
     glitches: int = 28
     motion: bool = True
+    temporary: bool = False
     wake_enabled: bool = False
+    microphone_muted: bool = False
+    review_dictation: bool = False
     microphone_id: str = ""
     tts: bool = True
     device: str = "cpu"
@@ -60,6 +63,8 @@ class Settings:
     piper_model: str = ""
     music: str = ""
     economy: bool = True
+    editor: str = "pycharm"
+    code_directory: str = ""
 
     @property
     def assets_path(self):
@@ -92,6 +97,8 @@ class Settings:
             cfg.device = "cpu"
         if cfg.speech_model not in {"small", "medium"}:
             cfg.speech_model = "small"
+        if cfg.editor not in {"vscode", "pycharm"}:
+            cfg.editor = "pycharm"
         return cfg
 
     def save(self, directory=DATA):

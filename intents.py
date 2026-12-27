@@ -16,6 +16,8 @@ class Intent:
     subject: str = ""
     path: str = ""
     target: str = ""
+    # Название редактора определяет только локальный разбор или выбор в меню.
+    editor: str = ""
 
 
 @dataclass(frozen=True)

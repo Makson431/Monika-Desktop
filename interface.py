@@ -1,4 +1,6 @@
 import math
+import os
+from snippets import blocks
 import time
 from datetime import datetime
 
@@ -32,6 +34,7 @@ from PySide6.QtWidgets import (
     QGraphicsDropShadowEffect,
     QHBoxLayout,
     QLabel,
+    QMenu,
     QLayout,
     QPushButton,
     QStackedWidget,
@@ -103,6 +106,12 @@ def symbol(name, color="#B7D9C2"):
     elif name == "stop":
         p.setBrush(QColor(color))
         p.drawRoundedRect(QRectF(6.5, 6.5, 11, 11), 2, 2)
+    elif name == "code":
+        line(7, 7, 2, 12)
+        line(2, 12, 7, 17)
+        line(14, 4, 10, 20)
+        line(17, 7, 22, 12)
+        line(22, 12, 17, 17)
     elif name == "copy":
         p.drawRoundedRect(QRectF(8, 8, 11, 13), 2, 2)
         line(15, 4, 5, 4)
@@ -186,7 +195,11 @@ class MessageEdit(QTextEdit):
         return source.hasUrls() or super().canInsertFromMimeData(source)
 
     def insertFromMimeData(self, source):
-        if source.hasUrls() and all(url.scheme() in {"https", "http"} for url in source.urls()):
+        if source.hasUrls() and all(url.isLocalFile() for url in source.urls()):
+            paths = [os.path.normpath(url.toLocalFile()) for url in source.urls()]
+            if all(not any(c in path for c in '"\r\n') for path in paths):
+                self.insertPlainText(" ".join(f'"{path}"' for path in paths))
+        elif source.hasUrls() and all(url.scheme() in {"https", "http"} for url in source.urls()):
             self.insertPlainText(" ".join(url.toString() for url in source.urls()) + " ")
         else:
             super().insertFromMimeData(source)
@@ -196,6 +209,7 @@ class MessageEdit(QTextEdit):
 
     def setText(self, value):
         self.setPlainText(value)
+        self.moveCursor(QTextCursor.MoveOperation.End)
 
     def keyPressEvent(self, event):
         if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter) and not (
@@ -213,6 +227,10 @@ class ReplyPanel(QWidget):
     settings = Signal()
     history = Signal()
     hidden = Signal()
+    replayRequested = Signal()
+    chooseRequested = Signal(str)
+    holdStarted = Signal()
+    holdFinished = Signal(bool)
 
     def __init__(self, cfg):
         super().__init__(None, TOP)
@@ -261,6 +279,14 @@ class ReplyPanel(QWidget):
         row.addStretch()
         self.timestamp = label(datetime.now().strftime("%d.%m  /  %H:%M"), "meta")
         row.addWidget(self.timestamp)
+        self.copy_code = IconButton("code", "Скопировать только код")
+        self.copy_code.clicked.connect(self.copy_snippet)
+        self.replay = IconButton("speaker", "Озвучить ответ ещё раз")
+        self.replay.clicked.connect(self.replayRequested)
+        for button in (self.copy_code, self.replay):
+            button.setFixedSize(26, 23)
+            button.hide()
+            row.addWidget(button)
         self.copy = IconButton("copy", "Скопировать полный ответ")
         self.copy.setFixedSize(26, 23)
         self.copy.clicked.connect(self.copy_answer)
@@ -301,6 +327,25 @@ class ReplyPanel(QWidget):
         self.reply.setAccessibleName("Ответ Моники")
         self.reply.document().setDocumentMargin(1)
         self.stack.addWidget(self.reply)
+        self.choices = QWidget()
+        buttons = QHBoxLayout(self.choices)
+        buttons.setContentsMargins(0, 0, 0, 0)
+        buttons.setSpacing(5)
+        buttons.addStretch()
+
+        def choice(text, action):
+            button = QPushButton(text)
+            button.setObjectName("small")
+            button.clicked.connect(lambda: self.chooseRequested.emit(action))
+            buttons.addWidget(button)
+            return button
+
+        self.cancel = choice("Отмена", "cancel")
+        self.pick_file = choice("Файл…", "file")
+        self.pick_folder = choice("Папка…", "folder")
+        self.approve = choice("Подтвердить", "confirm")
+        self.choices.hide()
+        root.addWidget(self.choices)
         self.notice = label("", "error")
         self.notice.setWordWrap(True)
         self.notice.hide()
@@ -319,12 +364,18 @@ class ReplyPanel(QWidget):
         self.entry.setFixedHeight(32)
         self.entry.textChanged.connect(self.contentChanged)
         self.entry.setObjectName("message")
-        self.entry.setPlaceholderText("Спроси или скажи, что сделать…")
+        self.entry.setPlaceholderText("Временный диалог…" if cfg.temporary else "Напиши Монике…")
         self.entry.setAccessibleName("Сообщение Монике")
         self.question = ""
         self.watching = False
         self.entry.returnPressed.connect(self.send)
         box.addWidget(self.entry, 1)
+        self.hold_source = None
+        self.mic = IconButton("mic", "Удерживай для разговора · Ctrl+Пробел в поле ввода")
+        self.mic.setObjectName("mic")
+        self.mic.installEventFilter(self)
+        self.entry.installEventFilter(self)
+        box.addWidget(self.mic)
         self.stop = IconButton("stop", "Прервать ответ или речь · Esc")
         self.stop.clicked.connect(self.stopAudio)
         self.stop.setEnabled(False)
@@ -341,6 +392,55 @@ class ReplyPanel(QWidget):
         self.last_type = time.monotonic()
         self.progress = 0.0
 
+    def end_hold(self, discard=False):
+        if self.hold_source is not None:
+            self.hold_source = None
+            self.mic.setDown(False)
+            self.holdFinished.emit(discard)
+
+    def eventFilter(self, obj, event):
+        kind = event.type()
+        mouse = obj is self.mic and kind in (QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonRelease)
+        keyboard = kind in (QEvent.Type.KeyPress, QEvent.Type.KeyRelease)
+        if kind == QEvent.Type.FocusOut and self.hold_source == "key":
+            self.end_hold(True)
+        if keyboard and event.key() == Qt.Key.Key_Escape and self.hold_source:
+            self.end_hold(True)
+            return True
+        if mouse and event.button() == Qt.MouseButton.LeftButton:
+            if kind == QEvent.Type.MouseButtonRelease:
+                if self.hold_source == "mouse":
+                    self.end_hold(not self.mic.rect().contains(event.position().toPoint()))
+                return True
+            source = "mouse"
+        elif keyboard and event.key() == Qt.Key.Key_Space:
+            if event.isAutoRepeat():
+                return self.hold_source == "key"
+            if kind == QEvent.Type.KeyRelease:
+                if self.hold_source == "key":
+                    self.end_hold()
+                    return True
+                return False
+            if obj is not self.mic and event.modifiers() != Qt.KeyboardModifier.ControlModifier:
+                return False
+            source = "key"
+        else:
+            return super().eventFilter(obj, event)
+        if self.hold_source is None:
+            self.hold_source = source
+            self.mic.setDown(True)
+            self.holdStarted.emit()
+        return True
+
+    def changeEvent(self, event):
+        if event.type() == QEvent.Type.ActivationChange and not self.isActiveWindow() and hasattr(self, "mic"):
+            self.end_hold(True)
+        super().changeEvent(event)
+
+    def hideEvent(self, event):
+        self.end_hold(True)
+        super().hideEvent(event)
+
     def suggest(self, cmd):
         if cmd.endswith(" "):
             self.entry.setText(cmd)
@@ -352,6 +452,37 @@ class ReplyPanel(QWidget):
         value = self.entry.text().strip()
         if value and self.send_button.isEnabled():
             self.submit.emit(value)
+
+    def request_buttons(self, pending=None):
+        field = pending.field if pending else ""
+        self.choices.setVisible(field in {"path", "confirm"})
+        self.approve.setVisible(field == "confirm")
+        self.pick_file.setVisible(field == "path" and pending.intent.action not in {"list", "search", "mkdir"})
+        self.pick_folder.setVisible(field == "path" and pending.intent.action not in {"edit", "read", "write", "append"})
+        self.contentChanged.emit()
+
+    def finish_answer(self):
+        self.copy.setVisible(bool(self.full))
+        self.replay.setVisible(bool(self.full))
+        self.copy_code.setVisible(bool(blocks(self.full)))
+
+    def copy_snippet(self):
+        parts = blocks(self.full)
+        if not parts:
+            return
+        if len(parts) == 1:
+            part = parts[0]
+        else:
+            menu = QMenu(self)
+            for i, part in enumerate(parts, 1):
+                menu.addAction(f"Блок {i}  ·  {len(part.splitlines())} строк").setData(part)
+            choice = menu.exec(self.copy_code.mapToGlobal(self.copy_code.rect().bottomLeft()))
+            menu.deleteLater()
+            if not choice:
+                return
+            part = choice.data()
+        QApplication.clipboard().setText(part)
+        self.notice_text("Код скопирован")
 
     def copy_answer(self):
         QApplication.clipboard().setText(self.full)
@@ -374,7 +505,7 @@ class ReplyPanel(QWidget):
         self.full, self.count = text, 0
         self.contentChanged.emit()
         self.reply.clear()
-        self.copy.show()
+        self.finish_answer()
         self.copy.setToolTip("Скопировать полный ответ")
         self.timestamp.setText(datetime.now().strftime("%d.%m  /  %H:%M"))
         self.last_type = time.monotonic()
@@ -469,7 +600,9 @@ class ReplyPanel(QWidget):
 
     def set_status(self, value):
         self.raw_status = value
-        self.status.setText(("◉ Слежка · " if self.watching else "●  ") + value)
+        prefix = "◉ Слежка · " if self.watching else "◌ " if self.cfg.temporary else "●  "
+        self.status.setText(prefix + value)
+        self.status.setToolTip("Временный диалог" if self.cfg.temporary else "История сохраняется на компьютере")
         busy = value in (LISTEN, PROCESS, GENERATE, SPEAK)
         self.stop.setEnabled(busy)
         self.send_button.setEnabled(True)
@@ -490,6 +623,7 @@ class ReplyPanel(QWidget):
             self.entry.setFocus()
 
     def conceal(self):
+        self.end_hold(True)
         self.hiding = True
         self.fade.stop()
         self.fade.setStartValue(self.windowOpacity())
@@ -511,7 +645,7 @@ class ReplyPanel(QWidget):
         lines = max(draft_rows, rows(self.question), rows(self.full))
         extra = min(12, max(0, lines - 4))
         w = min(384 + extra * 14, a.width())
-        h = min(258 + extra * 18, a.height())
+        h = min(258 + extra * 18 + (0 if self.choices.isHidden() else 34), a.height())
         self.entry.setFixedHeight(min(94, 32 + 18 * max(0, draft_rows - 1)))
         left = pet.left() - a.left() - gap
         right = a.right() - pet.right() - gap
@@ -537,6 +671,8 @@ class ReplyPanel(QWidget):
         mode = w < 345, h < 300, h < 240
         if mode != self.layout_mode:
             narrow, short, very_short = self.layout_mode = mode
+            for button in (self.mic, self.stop, self.send_button):
+                button.setFixedWidth(29 if narrow else 36)
             for tool in self.tools:
                 tool.setVisible(not narrow)
             for part in self.compact_parts:

@@ -42,6 +42,8 @@ class Workers(QObject):
 
     def _run(self, lane, jobs):
         while not self.closed.is_set():
+            # Не держим запись микрофона и результат предыдущей задачи в простаивающем потоке.
+            fn = result = None
             job, token, fn = jobs.get()
             if token.is_set():
                 continue

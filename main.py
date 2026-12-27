@@ -10,9 +10,10 @@ from PySide6.QtCore import QMicrophonePermission, QObject, Qt, QTimer
 from screen_capture import capture_screens, capture_wayland, uses_portal
 from PySide6.QtWidgets import QApplication, QDialog, QFileDialog, QInputDialog, QMenu, QSystemTrayIcon
 
-from file_editor import Document, generate_file, review, validate_python
+from ide import EDITORS
+from file_editor import CodeReview, Document, generate_file, review, validate_python
 from animation import Animator, Artwork
-from brain import ConnectionLost, ask
+from brain import ConnectionLost, Reply, ask
 from character import Character
 from conversation import Result, respond
 from dialogs import Journal, PackageDialog, Preferences
@@ -31,10 +32,12 @@ from interface import (
 from jobs import Workers
 from listener import Recorder, Transcriber, WAKE
 from memory import Memory
+from reminders import AlarmBook, clock
 from movement import State
 from project_packages import stop_installers
 from settings import DATA, ROOT, Settings
 from voice import Player, synthesize, speech_parts
+from voice_pack import stop_voice_download
 
 
 class Assistant(QObject):
@@ -43,6 +46,12 @@ class Assistant(QObject):
         self.app = app
         self.cfg = cfg or Settings.load()
         self.memory = memory or Memory(DATA / "memory.sqlite3")
+        self.temporary_turns = deque(maxlen=12)
+        self.alarms = AlarmBook(self.memory.path)
+        self.alarm_tick = QTimer(self)
+        self.alarm_tick.setInterval(1000)
+        self.alarm_tick.setTimerType(Qt.TimerType.PreciseTimer)
+        self.alarm_tick.timeout.connect(self.check_alarms)
         self.art = Artwork(self.cfg.assets_path)
         self.pet = Character(self.cfg, self.art, app.primaryScreen())
         self.panel = ReplyPanel(self.cfg)
@@ -68,10 +77,12 @@ class Assistant(QObject):
         self.pending_voice = deque(maxlen=2)
         self.mic_fault = False
         self.mic_permission_pending = False
+        self.holding = self.dictating = self.dictation_draft = False
         self.screen_job = False
         self.private_reply = False
         self.pending = None
-        self.resource = ""
+        self.resource = self.resource_editor = ""
+        self.review_dialog = None
         self.context_until = 0
         self.voice_turn = False
         self.package_dialog = None
@@ -82,6 +93,12 @@ class Assistant(QObject):
         self.pet.clicked.connect(lambda: self.open_chat(True))
         self.pet.menuRequested.connect(self.menu)
         self.panel.submit.connect(self.send)
+        self.panel.replayRequested.connect(self.replay)
+        self.panel.chooseRequested.connect(self.answer_prompt)
+        self.panel.holdStarted.connect(self.begin_hold)
+        self.panel.holdFinished.connect(self.finish_hold)
+        self.panel.mic.setEnabled(not self.cfg.microphone_muted)
+        self.recorder.limit.connect(self._hold_limit, Qt.ConnectionType.QueuedConnection)
         self.panel.contentChanged.connect(self.layout_panel)
         self.panel.settings.connect(self.preferences)
         self.panel.history.connect(self.journal)
@@ -111,6 +128,8 @@ class Assistant(QObject):
         self.report_assets()
         self.timer.start(34 if self.cfg.economy else 17)
         self.update_tray()
+        if self.alarms.next_due is not None:
+            self.alarm_tick.start()
         self.app.aboutToQuit.connect(self.shutdown)
 
     def report_assets(self):
@@ -140,9 +159,12 @@ class Assistant(QObject):
                               else self.pet.screen_ref)
 
     def _panel_hidden(self):
+        if self.dictating:
+            self.interrupt()
         self.pet.chat_visible = False
         self.pending = None
-        self.resource = ""
+        self.panel.request_buttons()
+        self.resource = self.resource_editor = ""
         self.set_watching(False)
 
     def status(self, value):
@@ -155,13 +177,21 @@ class Assistant(QObject):
             LISTEN: State.IDLE,
         }.get(value)
 
-    def interrupt(self):
+    def interrupt(self, *, keep_context=False):
+        if self.holding or self.dictating:
+            self.holding = self.dictating = False
+            self.panel.end_hold(True)
+            self.update_tray()
         if self.drafting:
             self.panel.show_answer("")
             self.drafting = False
         self.cancel.set()
-        self.pending = None
-        self.resource = ""
+        if not keep_context:
+            self.pending = None
+            self.resource = self.resource_editor = ""
+            self.panel.request_buttons()
+        if self.review_dialog is not None:
+            self.review_dialog.reject()
         if self.package_dialog is not None:
             self.package_dialog.reject()
         self.cancel = threading.Event()
@@ -180,25 +210,68 @@ class Assistant(QObject):
         self.panel.notice_text("")
         self.status(ONLINE)
 
+    def replay(self):
+        if self.drafting or not self.panel.full:
+            return
+        self.interrupt(keep_context=True)
+        self.private_reply = True
+        self._read_answer(self.generation, self.panel.full)
+
+    def answer_prompt(self, action):
+        pending = self.pending
+        if not pending or time.monotonic() >= self.context_until:
+            self.panel.request_buttons()
+            self.panel.notice_text("Подтверждение устарело. Повтори просьбу.")
+            return
+        if action == "cancel":
+            answer = "Отмена"
+        elif action == "confirm" and pending.field == "confirm":
+            answer = "Да"
+        elif pending.field == "path" and action in {"file", "folder"}:
+            self.interrupt(keep_context=True)
+            folder = action == "folder"
+            dialog = QFileDialog(self.panel, "Выбери папку" if folder else "Выбери файл")
+            dialog.setOption(QFileDialog.Option.DontUseNativeDialog, True)
+            dialog.setFileMode(QFileDialog.FileMode.Directory if folder else QFileDialog.FileMode.ExistingFile)
+            accepted = dialog.exec()
+            names = dialog.selectedFiles()
+            dialog.deleteLater()
+            if not accepted or not names or pending is not self.pending:
+                return
+            if time.monotonic() >= self.context_until:
+                self.panel.notice_text("Подтверждение устарело. Повтори просьбу.")
+                return
+            answer = '"' + names[0] + '"'
+        else:
+            return
+        draft = self.panel.entry.text()
+        self.send(answer)
+        if draft:
+            self.panel.entry.setText(draft)
+
+    def _choice(self, job, token, kind, *args):
+        answer = queue.Queue(maxsize=1)
+        self.workers.event.emit(job, kind, (*args, answer))
+        while not token.is_set():
+            try:
+                return answer.get(timeout=0.1)
+            except queue.Empty:
+                continue
+        raise InterruptedError
+
     def _package_options(self, job, token):
-        def confirm(environment, packages, manifests):
-            answer = queue.Queue(maxsize=1)
-            self.workers.event.emit(job, "confirm_packages", (environment, packages, manifests, answer))
-            while not token.is_set():
-                try:
-                    return answer.get(timeout=0.1)
-                except queue.Empty:
-                    continue
-            raise InterruptedError
+        return dict(confirm=lambda *args: self._choice(job, token, "confirm_packages", *args),
+                    progress=lambda text: self.workers.event.emit(job, "progress", text))
 
-        return dict(confirm=confirm, progress=lambda text: self.workers.event.emit(job, "progress", text))
-
-    def _confirm_packages(self, environment, packages, manifests, answer):
-        dialog = PackageDialog(self.panel, environment, packages, manifests)
-        self.package_dialog = dialog
+    def _confirm(self, kind, result):
+        *args, answer = result
+        if kind == "review_code":
+            dialog = self.review_dialog = CodeReview(self.panel, *args)
+        else:
+            dialog = self.package_dialog = PackageDialog(self.panel, *args)
 
         def finished(code):
-            self.package_dialog = None
+            self.review_dialog = self.package_dialog = None
             answer.put_nowait(code == QDialog.DialogCode.Accepted)
             dialog.deleteLater()
 
@@ -212,9 +285,9 @@ class Assistant(QObject):
             return
         if not text:
             return
-        pending, resource = None, ""
+        pending, resource, resource_editor = None, "", ""
         if time.monotonic() < self.context_until:
-            pending, resource = self.pending, self.resource
+            pending, resource, resource_editor = self.pending, self.resource, self.resource_editor
         self.interrupt()
         self.open_chat()
         self.panel.question = text
@@ -234,13 +307,16 @@ class Assistant(QObject):
         self.workers.submit("brain", job, token, lambda: respond(
             text, cfg, memory, token,
             generating=lambda: self.workers.event.emit(job, "generating", None),
-            pending=pending, resource=resource, **self._package_options(job, token),
+            pending=pending, resource=resource, resource_editor=resource_editor,
+            preview=lambda *args: self._choice(job, token, "review_code", *args),
+            **self._package_options(job, token),
         ))
 
     def _chat(self, job):
         # Захватываем экран только для разговора и только в потоке Qt.
         text, memory, token = self.question, self.memory, self.cancel
         economy = self.cfg.economy
+        temporary = tuple(self.temporary_turns) if self.cfg.temporary else None
         picture = None
         portal = False
         if self.panel.watching and not text.startswith("/"):
@@ -257,9 +333,12 @@ class Assistant(QObject):
 
         def generate():
             frame = capture_wayland(token) if portal else picture
+            budget = 2800 if economy else 5000
+            context = (memory.context(budget) if temporary is None else
+                       Memory.messages(reversed(temporary), budget))
             return ask(
                 text,
-                memory.context(2800 if economy else 5000),
+                context,
                 lambda: self.workers.event.emit(job, "generating", None),
                 token,
                 image=frame, economy=economy,
@@ -282,17 +361,21 @@ class Assistant(QObject):
         elif kind == "progress":
             self.status(GENERATE)
             self.panel.notice_text(str(result))
-        elif kind == "confirm_packages":
-            self._confirm_packages(*result)
+        elif kind in ("confirm_packages", "review_code"):
+            self._confirm(kind, result)
         elif kind == "brain":
             if result is None:
                 self._chat(job)
                 return
             if isinstance(result, Result):
-                if result.timer_seconds:
-                    self.start_countdown(result.timer_seconds)
+                if result.alarm:
+                    try:
+                        result = replace(result, reply=Reply(self.alarm_action(result.alarm)))
+                    except sqlite3.Error:
+                        result = replace(result, reply=Reply("Таймеры недоступны. Проверь доступ к базе Моники."))
                 self.private_reply = result.private
                 self.pending, self.resource = result.pending, result.resource
+                self.resource_editor = result.editor
                 self.context_until = time.monotonic() + 120
                 result = result.reply
             self.reply = result
@@ -300,26 +383,29 @@ class Assistant(QObject):
             self.pet.moves.seated = result.pose == "sit"
             if self.drafting:
                 self.panel.stream_text(result.text)
-                self.panel.copy.show()
+                self.panel.finish_answer()
                 self.drafting = False
             else:
                 self.panel.show_answer(result.text)
-            if not self.screen_job:
+            self.panel.request_buttons(self.pending)
+            if self.cfg.temporary and not self.screen_job:
+                self.temporary_turns.append((self.question, result.text))
+            elif not self.screen_job:
                 try:
                     self.memory.turn(self.question, result.text)
                 except sqlite3.Error:
                     self.panel.notice_text("Не удалось сохранить ответ в истории.")
             self._read_answer(job, result.text)
         elif kind == "editor":
-            doc, content = result
+            doc, content, editor = result
             try:
                 if review(self.panel, doc, content) and job == self.generation:
                     doc.save(content)
                     from actions import open_code
                     token = self.cancel
-                    self.workers.submit("brain", job, token, lambda: open_code(
-                        doc.path, token, **self._package_options(job, token), edited=True
-                    ))
+                    self.workers.submit("brain", job, token, lambda: Result(open_code(
+                        doc.path, token, **self._package_options(job, token), edited=True, editor=editor
+                    ), resource=str(doc.path), editor=editor))
                     return
             except (ValueError, OSError) as exc:
                 self.panel.notice_text(str(exc))
@@ -341,6 +427,24 @@ class Assistant(QObject):
                 self._read_answer(job, result.text)
             else:
                 self._spoken()
+        elif kind == "dictation":
+            self.busy = self.dictating = False
+            self.status(ONLINE)
+            text, notice = result
+            text = WAKE.sub("", text, count=1).strip()
+            self.panel.notice_text("")
+            if not text:
+                self.panel.notice_text(notice or "Не расслышала. Повтори просьбу.")
+            elif self.dictation_draft or self.panel.entry.text().strip() or (
+                self.pending and self.pending.field == "confirm"
+            ):
+                self.panel.entry.setText((self.panel.entry.text().rstrip() + " " + text).lstrip())
+                self.panel.entry.setFocus()
+                self.panel.notice_text("Проверь текст и нажми Enter для отправки.")
+            else:
+                self.send(text, voice=True)
+                if notice:
+                    self.panel.notice_text(notice)
         elif kind == "whisper":
             self.decoding = False
             transcript, ended, duration, *metadata = result
@@ -382,6 +486,8 @@ class Assistant(QObject):
                 elif not self.voice_playing:
                     self._spoken()
             else:
+                if lane == "dictation":
+                    self.dictating = False
                 if lane == "whisper":
                     self.microphone_error(str(exc))
                     return
@@ -396,24 +502,43 @@ class Assistant(QObject):
                     self.panel.entry.setText(self.question)
                     self.panel.entry.selectAll()
 
-    def start_countdown(self, seconds):
-        timer = QTimer(self)
-        timer.setSingleShot(True)
-        timer.setTimerType(Qt.TimerType.PreciseTimer)
+    def alarm_action(self, request):
+        result = self.alarms.perform(request)
+        self.sync_alarms()
+        return result
 
-        def finished():
-            timer.deleteLater()
-            if self.closing:
-                return
-            message = "Время вышло!"
-            self.app.beep()
-            self.tray.showMessage("Моника · Таймер", message)
-            self.panel.notice_text(message)
-            if not self.busy and not self.concealed and self.panel.isVisible():
+    def sync_alarms(self):
+        if self.alarms.next_due is None:
+            self.alarm_tick.stop()
+        elif not self.alarm_tick.isActive():
+            self.alarm_tick.start()
+        self.update_tray()
+
+    def check_alarms(self):
+        if self.closing:
+            return
+        try:
+            expired = self.alarms.collect()
+        except sqlite3.Error:
+            self.panel.notice_text("Не удалось прочитать таймеры. Повторю через секунду.")
+            return
+        self.sync_alarms()
+        if not expired:
+            return
+        lines = [("Напоминание · " + item.name if item.reminder else
+                  f"Время вышло · {item.name}" if item.name else "Время вышло!") for item in expired]
+        message = "\n".join(lines[:3])
+        if len(lines) > 3:
+            message += f"\nЕщё уведомлений — {len(lines) - 3}."
+        self.app.beep()
+        title = "Таймеры" if len(expired) > 1 else "Напоминание" if expired[0].reminder else "Таймер"
+        self.tray.showMessage("Моника · " + title, message)
+        if not self.busy and not self.concealed and not self.app.activeModalWidget():
+            self.panel.notice_text(message[:145])
+            if self.panel.isVisible() and self.state == ONLINE and not self.pending and self.cfg.tts:
+                self.recorder.stop(discard=True)
+                self.private_reply = True
                 self._read_answer(self.generation, message)
-
-        timer.timeout.connect(finished)
-        timer.start(seconds * 1000)
 
     def _read_answer(self, job, text):
         if not self.cfg.tts:
@@ -433,7 +558,7 @@ class Assistant(QObject):
         text = self.voice_parts.popleft()
         self.voice_pending = True
         rate, model, token = self.cfg.rate, self.cfg.piper_model, self.cancel
-        private = self.screen_job or self.private_reply
+        private = self.screen_job or self.private_reply or self.cfg.temporary
         self.workers.submit("voice", self.generation, token, lambda: synthesize(
             text, rate, model, token, local_only=private
         ))
@@ -464,7 +589,7 @@ class Assistant(QObject):
         self.busy = self.screen_job = self.private_reply = False
         self.status(ONLINE)
         if (self.pending and self.pending.field != "confirm" and self.voice_turn and self.cfg.wake_enabled
-                and not self.mic_fault and self.panel.isVisible()):
+                and not self.mic_fault and not self.cfg.microphone_muted and self.panel.isVisible()):
             self.wake_since = time.monotonic()
             self.wake_deadline = self.wake_since + 8
             self.status(LISTEN)
@@ -486,6 +611,67 @@ class Assistant(QObject):
             "Ответ доступен в тексте. Ошибка озвучки: " + message[:155]
         )
 
+    def microphone_allowed(self):
+        if self.cfg.microphone_muted:
+            return False
+        if sys.platform != "darwin" or self.recorder.source:
+            return True
+        permission = QMicrophonePermission()
+        status = self.app.checkPermission(permission)
+        if status == Qt.PermissionStatus.Undetermined:
+            if not self.mic_permission_pending:
+                self.mic_permission_pending = True
+                self.app.requestPermission(permission, self, self.microphone_permission_result)
+            return False
+        if status == Qt.PermissionStatus.Denied:
+            self.microphone_error("Разреши доступ к микрофону в настройках конфиденциальности macOS.")
+            return False
+        return True
+
+    def begin_hold(self):
+        if self.concealed or self.closing or self.app.activeModalWidget() or not self.microphone_allowed():
+            self.panel.end_hold(True)
+            return
+        self.interrupt(keep_context=True)
+        self.dictation_draft = self.cfg.review_dictation or bool(self.panel.entry.text().strip())
+        try:
+            self.recorder.start(True, self.cfg.microphone_id, streaming=False)
+        except (OSError, RuntimeError) as exc:
+            self.panel.end_hold(True)
+            self.microphone_error(str(exc))
+            return
+        self.mic_fault = False
+        self.busy = self.holding = True
+        self.status(LISTEN)
+        self.update_tray()
+        self.panel.notice_text("Говори. Отпусти для распознавания · Esc для отмены")
+
+    def _hold_limit(self):
+        if self.holding:
+            self.dictation_draft = True
+            self.panel.end_hold()
+
+    def finish_hold(self, discard=False):
+        if not self.holding:
+            return
+        self.holding = False
+        self.update_tray()
+        samples = self.recorder.stop(discard=discard)
+        self.panel.notice_text("")
+        if discard or samples is None or len(samples) < 4000:
+            self.busy = False
+            self.status(ONLINE)
+            if not discard:
+                self.panel.notice_text("Удерживай микрофон или Ctrl+Пробел, пока говоришь.")
+            return
+        self.dictating = True
+        self.status(PROCESS)
+        self.panel.notice_text("Распознаю речь на компьютере…")
+        cfg, token = self.cfg, self.cancel
+        self.workers.submit("dictation", self.generation, token, lambda: self.whisper.manual(
+            samples, cfg.device, token, cfg.speech_model
+        ))
+
     def microphone_error(self, message):
         self.interrupt()
         self.mic_fault = True
@@ -493,7 +679,7 @@ class Assistant(QObject):
         self.update_tray()
 
     def _inputs_changed(self):
-        if self.closing or not self.cfg.wake_enabled:
+        if self.closing or not (self.cfg.wake_enabled or self.holding):
             return
         devices = self.recorder.devices
         selected = self.cfg.microphone_id or bytes(devices.defaultAudioInput().id()).hex()
@@ -533,7 +719,7 @@ class Assistant(QObject):
             self.heard(clip, ended, fallback, announced)
 
     def heard(self, samples, ended, fallback="", announced=False):
-        if self.busy or self.concealed or not self.cfg.wake_enabled or self.mic_fault:
+        if self.busy or self.concealed or not self.cfg.wake_enabled or self.cfg.microphone_muted or self.mic_fault:
             return
         if self.decoding:
             self.pending_voice.append((samples, ended, fallback, announced))
@@ -554,19 +740,10 @@ class Assistant(QObject):
     def listen(self, now):
         if self.busy or self.concealed or self.app.activeModalWidget() or self.menu_open:
             return
-        if not self.cfg.wake_enabled or self.mic_fault:
+        if not self.cfg.wake_enabled or self.cfg.microphone_muted or self.mic_fault:
             return
-        if sys.platform == "darwin" and not self.recorder.source:
-            permission = QMicrophonePermission()
-            status = self.app.checkPermission(permission)
-            if status == Qt.PermissionStatus.Undetermined:
-                if not self.mic_permission_pending:
-                    self.mic_permission_pending = True
-                    self.app.requestPermission(permission, self, self.microphone_permission_result)
-                return
-            if status == Qt.PermissionStatus.Denied:
-                self.microphone_error("Разреши доступ к микрофону в настройках конфиденциальности macOS.")
-                return
+        if not self.microphone_allowed():
+            return
         if not self.recorder.source:
             try:
                 self.recorder.start(True, self.cfg.microphone_id, streaming=True)
@@ -584,10 +761,17 @@ class Assistant(QObject):
         self.mic_permission_pending = False
 
     def update_tray(self):
-        mic = "ошибка микрофона" if self.mic_fault else (
-            "жду «Моника»" if self.cfg.wake_enabled else "микрофон выключен"
-        )
-        self.tray.setToolTip("Моника · " + mic + (" · Слежка" if self.panel.watching else ""))
+        if self.cfg.microphone_muted:
+            mic = "микрофон выключен"
+        elif self.holding:
+            mic = "запись по кнопке"
+        elif self.mic_fault:
+            mic = "ошибка микрофона"
+        else:
+            mic = "жду «Моника»" if self.cfg.wake_enabled else "микрофон по кнопке"
+        due = self.alarms.next_due
+        countdown = " · Таймер " + clock(due - time.time()) if due is not None else ""
+        self.tray.setToolTip("Моника · " + mic + (" · Слежка" if self.panel.watching else "") + countdown)
 
     def set_watching(self, enabled):
         if self.screen_job:
@@ -635,6 +819,9 @@ class Assistant(QObject):
         now = time.monotonic()
         dt = min(now - self.last, 0.25)
         self.last = now
+        if self.pending and now >= self.context_until:
+            self.pending = None
+            self.panel.request_buttons()
         self.listen(now)
         if self.concealed:
             return
@@ -652,7 +839,7 @@ class Assistant(QObject):
         if self.panel.isVisible():
             self.observe(now)
             if now - self.ui_last >= 0.033:
-                self.panel.update_ui(level)
+                self.panel.update_ui(self.recorder.input_level() if self.holding else level)
                 self.ui_last = now
 
     def preferences(self, tab=0):
@@ -676,13 +863,25 @@ class Assistant(QObject):
                 raise ValueError("Папка спрайтов не найдена.")
             art = Artwork(cfg.assets_path)
         if (self.cfg.microphone_id != cfg.microphone_id or self.cfg.device != cfg.device
-            or self.cfg.speech_model != cfg.speech_model
+            or self.cfg.speech_model != cfg.speech_model or self.cfg.microphone_muted != cfg.microphone_muted
             or self.cfg.wake_enabled != cfg.wake_enabled or self.cfg.tts and not cfg.tts and self.busy):
             self.interrupt()
         cfg.save()
         if self.cfg.device != cfg.device:
             self.whisper.cuda_failed = False
+        if self.cfg.temporary != cfg.temporary:
+            self.interrupt()
+            self.temporary_turns.clear()
+            self.reply = None
+            self.question = self.panel.question = ""
+            self.panel.show_answer("")
+            self.panel.stack.setCurrentIndex(0)
+            self.panel.notice_text("Временный диалог. Заметки и таймеры сохраняются отдельно."
+                                   if cfg.temporary else "История снова включена.")
         self.pet.cfg = self.panel.cfg = self.cfg = cfg
+        self.panel.entry.setPlaceholderText("Временный диалог…" if cfg.temporary else "Напиши Монике…")
+        self.panel.set_status(self.state)
+        self.panel.mic.setEnabled(not cfg.microphone_muted)
         self.timer.setInterval(34 if cfg.economy else 17)
         if art:
             self.pet.anim = Animator(art)
@@ -696,10 +895,11 @@ class Assistant(QObject):
         self.mic_fault = False
         self.update_tray()
 
-    def journal(self):
+    def journal(self, tab=0):
         if self.recorder.source:
             self.interrupt()
-        d = Journal(self.memory, self.panel if self.panel.isVisible() else self.pet)
+        d = Journal(self.memory, self.panel if self.panel.isVisible() else self.pet,
+                    self.alarms, self.alarm_action, tab)
         d.exec()
         d.deleteLater()
 
@@ -733,10 +933,16 @@ class Assistant(QObject):
         menu.action_refs = []
         menu.addAction("Микрофон и голосовой вызов…", lambda: self.preferences(1))
         menu.addAction("Написать сообщение", lambda: self.open_chat(True))
-        menu.addAction("Редактировать файл в PyCharm…", self.edit_in_ide)
-        menu.addAction("Написать код в PyCharm…", self.start_code)
+        coding = menu.addMenu("Работа с кодом")
+        for key in sorted(EDITORS, key=lambda k: k != self.cfg.editor):
+            name = EDITORS[key]
+            coding.addAction("Написать код в " + name + "…", lambda checked=False, k=key: self.start_code(k))
+            coding.addAction("Редактировать файл в " + name + "…", lambda checked=False, k=key: self.edit_in_ide(k))
+        coding.addSeparator()
+        coding.addAction("Редактор и папка программ…", lambda: self.preferences(3))
         menu.addAction("Команды для файлов", lambda: self.send("Команды для файлов"))
-        menu.addAction("История разговоров", self.journal)
+        menu.addAction("История и заметки", lambda: self.journal())
+        menu.addAction("Таймеры и напоминания…", lambda: self.journal(2))
         menu.addSeparator()
         menu.addAction("Настройки", lambda: self.preferences(0))
         menu.addAction("Размер Моники…", lambda: self.preferences(2))
@@ -759,6 +965,10 @@ class Assistant(QObject):
             not self.cfg.motion,
             lambda on: self.apply_settings(replace(self.cfg, motion=not on)),
         )
+        toggle("Временный диалог", self.cfg.temporary,
+               lambda on: self.apply_settings(replace(self.cfg, temporary=on)))
+        toggle("Отключить микрофон", self.cfg.microphone_muted,
+               lambda on: self.apply_settings(replace(self.cfg, microphone_muted=on)))
         toggle("Слежка · комментировать экран", self.panel.watching, self.set_watching)
         menu.addSeparator()
         emotions = menu.addMenu("Проверить эмоции")
@@ -782,7 +992,8 @@ class Assistant(QObject):
             menu.actions()
         )  # Сохраняем обёртки QAction на время жизни меню.
 
-    def edit_in_ide(self):
+    def edit_in_ide(self, editor=None):
+        editor = editor or self.cfg.editor
         self.interrupt()
         self.open_chat()
         name, _ = QFileDialog.getOpenFileName(self.panel, "Выбери файл проекта")
@@ -807,13 +1018,13 @@ class Assistant(QObject):
             content = generate_file(doc, task, token)
             if doc.path.suffix.casefold() == ".py":
                 validate_python(content, doc.path.name)
-            return doc, content
+            return doc, content, editor
 
         self.workers.submit("editor", self.generation, token, edit)
 
-    def start_code(self):
+    def start_code(self, editor=None):
         self.open_chat(True)
-        self.panel.entry.setText("Напиши код для ")
+        self.panel.suggest("Напиши код в " + EDITORS[editor or self.cfg.editor] + " для ")
 
     def hide_pet(self):
         self.interrupt()
@@ -836,13 +1047,19 @@ class Assistant(QObject):
 
     def shutdown(self):
         self.closing = True
+        self.holding = self.dictating = False
+        self.panel.end_hold(True)
         self.timer.stop()
+        self.alarm_tick.stop()
         self.workers.closed.set()
         self.cancel.set()
+        if self.review_dialog is not None:
+            self.review_dialog.reject()
         if self.package_dialog is not None:
             self.package_dialog.reject()
         self.recorder.stop(discard=True)
         stop_installers()
+        stop_voice_download()
         self.player.stop()
         self.tray.hide()
 

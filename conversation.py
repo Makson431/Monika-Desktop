@@ -1,13 +1,16 @@
 """Общий путь для набранных и распознанных на слух просьб."""
 import re
 from dataclasses import dataclass, replace
-from functools import lru_cache
 from pathlib import Path
 
 from PySide6.QtCore import QStandardPaths
 
 import actions
+import reminders
 from brain import Reply
+from code_requests import editor_request
+from file_editor import Document, generate_file, check_cancelled
+from ide import EDITORS
 from filesystem import FileCommand, file_path, parse_file_command, run_file_command, unquote
 from intents import APPS, FILES, SIMPLE, Intent, Pending, classify
 from natural_phrases import APP_NAMES, BUILTINS, MULTIPLE, PREFIX, TAIL, parse_phrase
@@ -22,6 +25,8 @@ class Result:
     resource: str = ""
     private: bool = True
     timer_seconds: int = 0
+    alarm: reminders.Request | None = None
+    editor: str = ""
 
 
 QUESTIONS = {
@@ -202,40 +207,35 @@ def _create_text(line, cancel):
     raise FileExistsError("Укажи свободное имя для файла.")
 
 
-@lru_cache(maxsize=1)
-def _spoken_numbers():
-    from num2words import num2words
+NOTE_RECALL = re.compile(
+    r"(?:(?:покажи|прочитай|открой|найди)(?: мне)? (?:(?:в )?(?:мои |моих |последние )?"
+    r"заметк(?:и|ах|у))|что я (?:записал[аи]?|сохранил[аи]?)(?: в заметках)?|"
+    r"что (?:у меня |есть )?в заметках)(?:\s+(?:(?:про|об?|по|со словом)\s+)?(.+))?", re.I)
 
-    numbers = {num2words(n, lang="ru"): n for n in range(1, 100)}
-    for word, value in list(numbers.items()):
-        numbers[re.sub(r"\bодин$", "одну", re.sub(r"\bдва$", "две", word))] = value
-    return numbers
+
+def _note_request(line, memory):
+    match = NOTE_RECALL.fullmatch(line)
+    if not match:
+        return None
+    query = unquote(match[1] or "")
+    rows = memory.notes(query, 6)
+    if not rows:
+        return Result(Reply("Подходящих заметок нет." if query else "Пока нет заметок. Скажи «Запомни» и текст."))
+    text = "\n\n".join(f"{stamp[:10]}  ·  {body[:1000]}" for stamp, body in rows[:5])
+    if len(rows) > 5 or any(len(row[1]) > 1000 for row in rows):
+        text += "\n\nВсе совпадения доступны в разделе «История и заметки»."
+    return Result(Reply(text))
 
 
 def _timer(line):
-    match = re.fullmatch(r"(?:(?:поставь|поставить|запусти|засеки|установи|включи)\s+(?:мне\s+)?)?"
-                         r"таймер(?:\s+(?:на\s+)?(.+))?", line, re.I)
-    if not match:
-        return None
-    duration = (match[1] or "").casefold().strip()
-    if line.casefold().startswith("таймер ") and not line.casefold().startswith("таймер на "):
-        return None
-    rest = duration
-    seconds = 0
-    while rest:
-        part = re.match(r"(?:(\d{1,6}|[а-яё]+(?:\s+[а-яё]+)??)\s*)??"
-                        r"(час(?:а|ов)?|ч|минут(?:у|ы|а)?|мин|м|секунд(?:у|ы|а)?|сек|с)\b", rest)
-        if not part:
-            break
-        amount = part[1] or "1"
-        value = int(amount) if amount.isdecimal() else _spoken_numbers().get(amount)
-        if not value:
-            break
-        seconds += value * {"ч": 3600, "м": 60, "с": 1}[part[2][0]]
-        rest = re.sub(r"^,?\s*(?:и\s+)?", "", rest[part.end():])
-    if rest or not 1 <= seconds <= 2_147_483:
-        return Result(Reply("Укажи длительность, например «Поставь таймер на 15 минут»."))
-    return Result(Reply(f"Поставила таймер на {duration}."), timer_seconds=seconds)
+    try:
+        request = reminders.parse(line)
+    except ValueError as exc:
+        return Result(Reply(str(exc)))
+    if request:
+        # Реальное изменение выполнит только активный запрос, после проверки номера задания.
+        return Result(Reply("Проверяю таймеры."), timer_seconds=request.seconds, alarm=request)
+    return None
 
 
 def _followup_edit(line, resource):
@@ -245,10 +245,41 @@ def _followup_edit(line, resource):
             and not re.search(r"[/\\]|(?:пакет|библиотек|зависимост|удали|переме|скопир)", line, re.I))
 
 
-def _execute(intent, cfg, memory, token, generating, progress, confirm, *, approved=False, explicit=False):
+def edit_program(path, task, editor, token, progress, confirm, preview):
+    if not preview:
+        return Result(Reply("Для сохранения открой окно проверки кода в Монике."))
+    doc = Document.load(path)
+    if doc.before is None:
+        raise FileNotFoundError(str(path))
+    content = generate_file(doc, task, token)
+    check_cancelled(token)
+    if content == doc.text:
+        return Result(Reply("Файл уже совпадает с предложенным кодом."), resource=str(doc.path), editor=editor)
+    if not preview(doc, content):
+        return Result(Reply("Отменила правку. Файл остался прежним."), resource=str(doc.path), editor=editor)
+    check_cancelled(token)
+    doc.save(content)
+    reply = actions.open_code(doc.path, token, progress, confirm, edited=True, editor=editor)
+    return Result(reply, resource=str(doc.path), editor=editor)
+
+
+def _execute(intent, cfg, memory, token, generating, progress, confirm, preview, *, approved=False, explicit=False):
     if token.is_set():
         raise InterruptedError
     action, subject = intent.action, intent.subject
+    editor = intent.editor or cfg.editor
+    if action in {"ide", "ide_file"}:
+        path = None
+        if action == "ide_file":
+            if not _path_answer(intent.path):
+                return _question(intent, "path", "Пришли полный путь к файлу или папке проекта.")
+            path = file_path(intent.path)
+            if not path.exists():
+                raise FileNotFoundError(str(path))
+            if not approved:
+                return _question(intent, "confirm", f"Открыть «{path}» в {EDITORS[editor]}? Ответь «да» или «отмена».")
+        (actions.open_vscode if editor == "vscode" else actions.open_pycharm)(path)
+        return Result(Reply("Открыла " + EDITORS[editor] + "."), resource=str(path or ""), editor=editor)
     if action in SIMPLE:
         return Result(actions.builtin(action, cfg), private=False)
     if action in APPS:
@@ -267,9 +298,18 @@ def _execute(intent, cfg, memory, token, generating, progress, confirm, *, appro
     if action == "note":
         return Result(actions.save_note(memory, subject))
     if action == "code":
-        created = actions.create_python_file(subject, token, generating)
-        reply = actions.open_code(created.path, token, progress, confirm, packages=created.packages)
-        return Result(reply, resource=str(created.path))
+        options = {}
+        if editor == "vscode":
+            if not preview:
+                return Result(Reply("Открой окно Моники для проверки кода перед сохранением."))
+            options["preview"] = preview
+        if cfg.code_directory:
+            options["directory"] = cfg.code_directory
+        created = actions.create_python_file(subject, token, generating, **options)
+        if created is None:
+            return Result(Reply("Отменила создание программы. Файл не записан."))
+        reply = actions.open_code(created.path, token, progress, confirm, packages=created.packages, editor=editor)
+        return Result(reply, resource=str(created.path), editor=editor)
     if action not in (*FILES, "packages"):
         return None
     if action != "search" and not _path_answer(intent.path):
@@ -309,6 +349,10 @@ def _execute(intent, cfg, memory, token, generating, progress, confirm, *, appro
             if subject:
                 description += "\n" + subject
             return _question(intent, "confirm", description + "\nВыполнить? Ответь «да» или «отмена».")
+    if action == "edit" and (intent.editor or (preview and path.suffix.casefold() in {".py", ".pyw"})):
+        if generating:
+            generating()
+        return edit_program(path, subject, editor, token, progress, confirm, preview)
     command = FileCommand(action, str(path), target, subject)
     reply = run_file_command(command, token, generating, progress, confirm=confirm)
     resource = str(path) if action not in ("delete", "move", "rename") else ""
@@ -316,13 +360,13 @@ def _execute(intent, cfg, memory, token, generating, progress, confirm, *, appro
 
 
 def respond(text, cfg, memory, cancel, generating=None, progress=None, confirm=None,
-            *, pending=None, resource=""):
+            *, pending=None, resource="", resource_editor="", preview=None):
     """None означает обычный разговор. Ответ модели никогда не передаётся как командная строка."""
     if cancel.is_set():
         raise InterruptedError
     line = actions.command_line(text)
     short = " ".join(re.sub(r"[,!.]+", " ", line).casefold().split())
-    callbacks = (cfg, memory, cancel, generating, progress, confirm)
+    callbacks = (cfg, memory, cancel, generating, progress, confirm, preview)
     if pending and short in CANCEL:
         return Result(Reply("Хорошо, отменила."))
     if pending and pending.field == "confirm" and short in YES:
@@ -343,11 +387,16 @@ def respond(text, cfg, memory, cancel, generating=None, progress=None, confirm=N
     instruction = re.sub(r'"[^"\n]+"|«[^»\n]+»', "…", line)
     if line.startswith(('"', "«")) or EXPLANATION.search(instruction):
         return None
+    if ide := editor_request(line, resource):
+        return _execute(ide, *callbacks, explicit=True)
     website = actions.open_website(line, cancel)
     if website:
         return Result(website)
     local = PREFIX.sub("", line)
-    result = _timer(TAIL.sub("", local.rstrip(" .!?"))) or _create_text(local, cancel)
+    if pending and pending.field == "subject" and pending.intent.action == "code" and "?" not in line:
+        return _execute(replace(pending.intent, subject=line), *callbacks)
+    simple = TAIL.sub("", local.rstrip(" .!?"))
+    result = _timer(simple) or _note_request(simple, memory) or _create_text(local, cancel)
     if result:
         return result
     intent = _direct(local)
@@ -358,7 +407,7 @@ def respond(text, cfg, memory, cancel, generating=None, progress=None, confirm=N
         if MULTIPLE.search(instruction) or "```" in line or "~~~" in line:
             return None
         if _followup_edit(line, resource):
-            return _execute(Intent("edit", line, resource), *callbacks)
+            return _execute(Intent("edit", line, resource, editor=resource_editor), *callbacks)
         if pending and pending.field == "subject" and "?" not in line:
             return _execute(replace(pending.intent, subject=line), *callbacks)
         if code := actions.CODE_REQUEST.fullmatch(line):
@@ -379,5 +428,5 @@ def respond(text, cfg, memory, cancel, generating=None, progress=None, confirm=N
         return None
     if resource and not intent.path and intent.action in ("read", "edit", "packages", "open", "append"):
         if REFERENCE.search(line):
-            intent = replace(intent, path=resource)
+            intent = replace(intent, path=resource, editor=resource_editor if intent.action == "edit" else "")
     return _execute(intent, *callbacks)

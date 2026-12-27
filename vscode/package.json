@@ -1,0 +1,39 @@
+{
+  "name": "monika-local-code",
+  "displayName": "Моника · Код",
+  "version": "1.3.0",
+  "publisher": "makson431",
+  "description": "Написать или изменить выделенный фрагмент с помощью локальной Ollama и сравнить результат до применения.",
+  "repository": {"type": "git", "url": "https://github.com/Makson431/Monika-Desktop.git", "directory": "vscode"},
+  "engines": {"vscode": "^1.95.0"},
+  "extensionKind": ["ui"],
+  "categories": ["Other"],
+  "main": "./extension.js",
+  "capabilities": {
+    "untrustedWorkspaces": {"supported": false},
+    "virtualWorkspaces": {"supported": false}
+  },
+  "contributes": {
+    "commands": [
+      {"command": "monika.write", "title": "Написать код у курсора", "category": "Моника", "enablement": "!editorReadonly && !editorHasSelection"},
+      {"command": "monika.rewrite", "title": "Изменить выделение", "category": "Моника", "enablement": "!editorReadonly && editorHasSelection"},
+      {"command": "monika.apply", "title": "Применить правку", "category": "Моника", "icon": "$(check)", "enablement": "resourceScheme == monika-preview"},
+      {"command": "monika.discard", "title": "Отклонить правку", "category": "Моника", "icon": "$(close)", "enablement": "resourceScheme == monika-preview"}
+    ],
+    "menus": {
+      "editor/context": [
+        {"command": "monika.write", "when": "!editorReadonly && !editorHasSelection", "group": "1_modification@81"},
+        {"command": "monika.rewrite", "when": "!editorReadonly && editorHasSelection", "group": "1_modification@82"}
+      ],
+      "editor/title": [
+        {"command": "monika.apply", "when": "resourceScheme == monika-preview", "group": "navigation@1"},
+        {"command": "monika.discard", "when": "resourceScheme == monika-preview", "group": "navigation@2"}
+      ],
+      "commandPalette": [
+        {"command": "monika.apply", "when": "resourceScheme == monika-preview"},
+        {"command": "monika.discard", "when": "resourceScheme == monika-preview"}
+      ]
+    }
+  },
+  "scripts": {"test": "node --test test/*.test.js"}
+}

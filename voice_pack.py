@@ -1,12 +1,11 @@
 """Install the versioned voice for source launches and release builds."""
 import hashlib
-import shutil
 import tempfile
 import threading
 import time
 from pathlib import Path
 from urllib.request import urlopen
-from zipfile import ZipFile
+from zipfile import BadZipFile, ZipFile
 
 from settings import DATA, ROOT
 
@@ -15,6 +14,26 @@ URL = f"https://github.com/Makson431/Monika-Desktop/releases/download/voice-ru-1
 SHA256 = "76dec0d76afc150a19a6305142276843fa78bd56ec218f06704e36bba5cc0707"
 FILES = ("voice.onnx", "decoder.onnx", "embeddings.npz", "vocab.json", "LICENSE.txt")
 _retry_at = 0.0
+_install_lock = threading.Lock()
+_install_thread = None
+_stop_install = threading.Event()
+
+
+class VoiceLoading(OSError):
+    """Пока основной голос загружается, используем только локальный резерв."""
+
+
+def stop_voice_download():
+    _stop_install.set()
+
+
+def _download():
+    global _retry_at
+    try:
+        install(DATA / "voices", _stop_install)
+    except (OSError, ValueError, BadZipFile, EOFError, KeyError):
+        _retry_at = time.monotonic() + 60
+
 
 
 def installed(folder):
@@ -41,10 +60,11 @@ def install(parent, cancel, archive=None):
                 raise ValueError("Архив голоса загрузился с ошибкой.")
         with ZipFile(archive) as pack:
             for name in FILES:
-                if cancel.is_set():
-                    raise InterruptedError
                 with pack.open(name) as source, (staging / name).open("wb") as output:
-                    shutil.copyfileobj(source, output, 1024 * 1024)
+                    while chunk := source.read(1024 * 1024):
+                        if cancel.is_set():
+                            raise InterruptedError
+                        output.write(chunk)
         try:
             staging.rename(target)
         except OSError:
@@ -55,19 +75,22 @@ def install(parent, cancel, archive=None):
 
 
 def voice_directory(cancel, *, download=True):
-    global _retry_at
+    global _install_thread
+    if cancel.is_set():
+        raise InterruptedError
     for parent in (ROOT / "models", DATA / "voices"):
         if installed(parent / NAME):
             return parent / NAME
-    if not download or time.monotonic() < _retry_at:
+    if not download:
         return None
-    try:
-        return install(DATA / "voices", cancel)
-    except InterruptedError:
-        raise
-    except (OSError, ValueError):
-        _retry_at = time.monotonic() + 60
-        return None
+    with _install_lock:
+        if time.monotonic() < _retry_at:
+            raise OSError("Не удалось загрузить пакет голоса.")
+        if _install_thread is None or not _install_thread.is_alive():
+            _stop_install.clear()
+            _install_thread = threading.Thread(target=_download, name="voice-download", daemon=True)
+            _install_thread.start()
+    raise VoiceLoading
 
 
 if __name__ == "__main__":

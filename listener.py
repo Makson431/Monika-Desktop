@@ -303,6 +303,14 @@ class Recorder(QObject):
             return None
         return self.samples(raw)
 
+    def input_level(self):
+        if not self.source or self.stream is not None or not self.raw:
+            return 0.0
+        # Один короткий отрезок для индикатора, без копирования всей записи.
+        window = self.fmt.bytesForDuration(40000)
+        frame = self.samples(self.raw[-window:])
+        return min(1.0, float(np.sqrt(np.mean(frame ** 2))) * 6) if frame.size else 0.0
+
     def samples(self, raw):
         dtype = {
             QAudioFormat.SampleFormat.Int16: "<i2",
@@ -371,6 +379,31 @@ class Transcriber:
         if cancel.is_set():
             raise InterruptedError
         return text or fallback, self.notice
+
+    def manual(self, samples, device, cancel, model_size):
+        if len(samples) < 4000 or not np.isfinite(samples).all() or np.std(samples) < 0.00015:
+            return "", "Не расслышала. Удерживай микрофон, пока говоришь."
+        text, notice = self.decode(samples, device, cancel, model_size, "")
+        if text:
+            return text, notice
+        # При первой загрузке Whisper кнопка тоже должна работать без сети.
+        try:
+            from vosk import KaldiRecognizer
+            recognizer = KaldiRecognizer(wake_model(), 16000)
+            pcm = (normalize_clip(samples) * 32767).astype("<i2")
+            words = []
+            for start in range(0, len(pcm), 8000):
+                if cancel.is_set():
+                    raise InterruptedError
+                if recognizer.AcceptWaveform(pcm[start:start + 8000].tobytes()):
+                    words.append(json.loads(recognizer.Result()).get("text", ""))
+            words.append(json.loads(recognizer.FinalResult()).get("text", ""))
+            text = " ".join(words).strip()
+            return text, notice if text else "Не расслышала. Попробуй ещё раз."
+        except InterruptedError:
+            raise
+        except Exception as exc:
+            raise RuntimeError("Не удалось распознать речь. Проверь модели Whisper и Vosk.") from exc
 
     def recognize(self, samples, device, cancel, model_size="small"):
         if len(samples) < 2400 or not np.isfinite(samples).all():
