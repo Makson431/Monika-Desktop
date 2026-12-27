@@ -373,7 +373,14 @@ class Assistant(QObject):
                 self.panel.show_answer("")
                 self.drafting = False
             if lane == "voice":
-                self.audio_failed(str(exc))
+                if not self.voice_pending:
+                    return
+                self.voice_pending = False
+                self.panel.notice_text("Не удалось озвучить фразу. " + str(exc)[:155])
+                if self.voice_parts:
+                    self._prepare_speech()
+                elif not self.voice_playing:
+                    self._spoken()
             else:
                 if lane == "whisper":
                     self.microphone_error(str(exc))
@@ -413,7 +420,7 @@ class Assistant(QObject):
             self._spoken()
             return
         self.busy = True
-        self.voice_parts = deque([text] if self.cfg.piper_model else speech_parts(text))
+        self.voice_parts = deque(speech_parts(text))
         if not self.voice_parts:
             self._spoken()
             return
@@ -708,16 +715,8 @@ class Assistant(QObject):
             self.busy = True
             self.reply = None
             self.status(GENERATE)
-            token = self.cancel
-            rate, model = self.cfg.rate, self.cfg.piper_model
-            self.workers.submit(
-                "voice",
-                self.generation,
-                token,
-                lambda: synthesize(
-                    "Проверка голоса. Раз, два, три.", rate, model, token
-                ),
-            )
+            self.voice_parts.append("Проверка голоса. Раз, два, три.")
+            self._prepare_speech()
 
     def menu(self, pos):
         self.menu_open = True

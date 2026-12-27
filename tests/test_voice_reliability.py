@@ -73,6 +73,24 @@ class SynthesisTests(unittest.TestCase):
         self.assertEqual(speech.wave, self.sample.wave)
         self.edge.assert_not_called()
 
+    def test_missing_piper_prefers_installed_profile_without_download(self):
+        self.pack.return_value = "profile"
+        with patch("portable_voice.load_voice") as load:
+            load.return_value.speak.return_value = np.array([3, -3000, 1000], dtype=np.int16)
+            speech = voice.synthesize("Привет", 0, "missing.onnx", self.cancel)
+            self.pack.assert_called_once_with(self.cancel, download=False)
+            self.assertIn("Моника", speech.notice)
+        self.reserve.assert_not_called()
+        self.edge.assert_not_called()
+
+    def test_damaged_voice_pack_uses_local_reserve(self):
+        from zipfile import BadZipFile
+        self.pack.side_effect = BadZipFile()
+        speech = voice.synthesize("Привет", 0, "", self.cancel)
+        self.assertIn("пакет голоса", speech.notice)
+        self.assertEqual(speech.wave, self.sample.wave)
+        self.edge.assert_not_called()
+
     def test_invalid_reference_audio_stays_offline(self):
         self.local.return_value = ("python", "model")
         with patch("reference_voice.generate", return_value=b"not audio"):

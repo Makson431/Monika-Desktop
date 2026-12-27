@@ -107,6 +107,8 @@ class RussianVoice:
             raise ValueError("Ошибка синтеза голоса Моники.")
         pcm *= min(1.0, 0.97 / max(0.001, float(np.max(np.abs(pcm)))))
         result = (pcm * 32767).astype("<i2")
+        if not result.any():
+            raise ValueError("Голос Моники вернул тишину.")
         if len(key[0]) <= 145 and result.nbytes <= 384000 and not cancel.is_set():
             # One voice worker. Keep at most 4.4 MiB of recent clips, in RAM only.
             self.recent[key] = result

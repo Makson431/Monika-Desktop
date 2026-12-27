@@ -2,6 +2,7 @@ import datetime as dt
 import os
 import re
 import webbrowser
+from contextlib import nullcontext
 import tempfile
 import threading
 from pathlib import Path
@@ -100,6 +101,18 @@ def save_note(memory, text):
     return Reply("Записала. Заметка доступна в разделе «История и заметки».", Emotion.HAPPY)
 
 
+def _browse(url):
+    # Windows ShellExecute can delegate to a COM handler on the worker thread.
+    if os.name == "nt":
+        from app_identity import com_apartment
+        context = com_apartment()
+    else:
+        context = nullcontext()
+    with context:
+        if not webbrowser.open(url, new=2):
+            raise OSError("Не удалось открыть браузер по умолчанию.")
+
+
 def open_website(line, token):
     target = website_request(line)
     if target is None:
@@ -109,8 +122,7 @@ def open_website(line, token):
         return Reply("Уточни адрес сайта, например «Открой сайт example.org».")
     if token.is_set():
         raise InterruptedError
-    if not webbrowser.open(url, new=2):
-        raise OSError("Не удалось открыть браузер по умолчанию.")
+    _browse(url)
     return Reply(f"Открыла {title} в браузере.")
 
 
@@ -189,8 +201,7 @@ def builtin(command, cfg):
     if command == "date":
         return Reply(now.strftime("Сегодня %d.%m.%Y."))
     if command == "browser":
-        if not webbrowser.open("https://www.google.com/"):
-            raise OSError("Не удалось открыть браузер по умолчанию.")
+        _browse("https://www.google.com/")
         return Reply("Открыла браузер.")
     if command == "music":
         path = Path(cfg.music)

@@ -54,12 +54,12 @@ def install(parent, cancel, archive=None):
     return target
 
 
-def voice_directory(cancel):
+def voice_directory(cancel, *, download=True):
     global _retry_at
     for parent in (ROOT / "models", DATA / "voices"):
         if installed(parent / NAME):
             return parent / NAME
-    if time.monotonic() < _retry_at:
+    if not download or time.monotonic() < _retry_at:
         return None
     try:
         return install(DATA / "voices", cancel)

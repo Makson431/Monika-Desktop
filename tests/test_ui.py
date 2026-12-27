@@ -319,6 +319,31 @@ class NativeInterface(unittest.TestCase):
         self.assertGreater(ctl.wake_deadline, time.monotonic())
         ctl.cfg.wake_enabled = False
 
+    def test_talk_preview_reaches_player_even_when_tts_disabled(self):
+        ctl = self.ctl
+        with patch("main.synthesize") as synth, patch.object(ctl.player, "play") as play:
+            synth.return_value.notice = ""
+            ctl.demonstrate(State.TALK)
+            self.until(lambda: play.called)
+            ctl.player.finished.emit()
+            self.assertFalse(ctl.busy)
+
+    def test_failed_middle_phrase_keeps_playback_and_queue(self):
+        ctl = self.ctl
+        ctl.cfg.tts = True
+        with patch("main.synthesize") as synth, patch.object(ctl.player, "play") as play:
+            speech = synth.return_value
+            speech.notice = ""
+            synth.side_effect = [speech, RuntimeError("error"), speech]
+            ctl._read_answer(ctl.generation, "Раз. Два! Три.")
+            self.until(lambda: ctl.voice_ready is not None)
+            self.assertTrue(ctl.voice_playing)
+            self.assertEqual(play.call_count, 1)
+            ctl.player.finished.emit()
+            self.assertEqual(play.call_count, 2)
+            ctl.player.finished.emit()
+            self.assertFalse(ctl.busy)
+
     def test_speech_prefetch_is_bounded_and_cancelled(self):
         ctl = self.ctl
         ctl.cfg.tts = True

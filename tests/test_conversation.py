@@ -153,6 +153,28 @@ class Conversation(unittest.TestCase):
             self.assertEqual(url.netloc, "www.youtube.com")
             self.assertEqual(parse_qs(url.query), {"search_query": ["видео с котятами"]})
 
+    def test_browser_search(self):
+        from urllib.parse import parse_qs, urlsplit
+        with patch("conversation.classify", side_effect=AssertionError), patch(
+            "actions.webbrowser.open", return_value=True
+        ) as browser:
+            for phrase, host, key in [
+                ("Моника, найди на ютубе C++ уроки", "www.youtube.com", "search_query"),
+                ("Найди C++ уроки в интернете", "www.google.com", "q"),
+                ("Поищи в Яндексе C++ уроки", "yandex.ru", "text"),
+                ("Открой браузер и найди C++ уроки", "www.google.com", "q"),
+                ("Open YouTube and find C++ уроки", "www.youtube.com", "search_query"),
+            ]:
+                with self.subTest(phrase=phrase):
+                    self.send(phrase)
+                    browser.assert_called_once()
+                    url = urlsplit(browser.call_args.args[0])
+                    self.assertEqual(url.netloc, host)
+                    self.assertEqual(parse_qs(url.query), {key: ["C++ уроки"]})
+                    browser.reset_mock()
+            self.send("Открой браузер и зайди на ютуб")
+            browser.assert_called_once_with("https://www.youtube.com/", new=2)
+
     def test_websites_do_not_shadow_apps_or_launch_untrusted_schemes(self):
         with patch("actions.webbrowser.open") as browser, patch("actions.application", return_value=Reply("OK")) as app:
             self.send("Открой Дискорд")

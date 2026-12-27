@@ -6,7 +6,7 @@ from natural_phrases import APP_NAMES, MULTIPLE, PREFIX, TAIL
 
 
 SITES = {
-    "www.youtube.com": "youtube|you tube|ютуб|ютюб|ютьюб|ю туб|ютубе|ютюбе",
+    "www.youtube.com": "youtube|you tube|ютуб|ютюб|ютьюб|ю туб|ютубе|ютюбе|ютьюбе|ютуп",
     "music.youtube.com": "youtube music|ютуб музыка|ютуб мьюзик",
     "www.google.com": "google|гугл|гугл поиск",
     "mail.google.com": "gmail|джимейл|джи мейл|гугл почта",
@@ -61,6 +61,42 @@ REQUEST = re.compile(
 DOMAIN = re.compile(r"(?:[a-zа-яё0-9](?:[a-zа-яё0-9-]{0,61}[a-zа-яё0-9])?\.)+"
                     r"(?:[a-zа-яё]{2,63}|xn--[a-z0-9-]+)", re.I)
 
+SEARCH_ENGINES = {
+    "www.youtube.com": ("YouTube", "https://www.youtube.com/results", "search_query"),
+    "www.google.com": ("Google", "https://www.google.com/search", "q"),
+    "yandex.ru": ("Яндексе", "https://yandex.ru/search/", "text"),
+}
+DESTINATION = (r"(?:на|в|через|on|in)\s+(?:ют(?:ью|ю|у)[бп]е?|you\s*tube|гугле?|google|"
+               r"яндексе?|yandex|интернете|браузере|браузер|сети|browser)")
+FIND = r"(?:найди|поищи|искать|найти|search(?: for)?|find)(?:\s+мне)?"
+
+
+def _search(line):
+    match = re.fullmatch(
+        rf"(?:открой|запусти|open)\s+(.+?),?\s+(?:и|and)\s+{FIND}(?:\s+там)?\s+(.+)", line, re.I)
+    if match:
+        destination, query = match.groups()
+        destination = re.sub(r"^(?:сайт|в браузере)\s+", "", destination, flags=re.I)
+    elif match := re.fullmatch(rf"{FIND}\s+({DESTINATION})[ ,:]+(.+)", line, re.I):
+        destination, query = match.groups()
+    elif match := re.fullmatch(rf"{FIND}\s+(.+?)\s+({DESTINATION})", line, re.I):
+        query, destination = match.groups()
+    elif match := re.fullmatch(r"(загугли|погугли)\s+(.+)", line, re.I):
+        destination, query = "google", match[2]
+    else:
+        return None
+    destination = re.sub(r"^(?:на|в|через|on|in)\s+", "", destination, flags=re.I).casefold()
+    if destination in {"браузер", "браузере", "интернете", "сети", "browser", "гугле"}:
+        destination = "google"
+    elif destination == "яндексе":
+        destination = "yandex"
+    engine = SEARCH_ENGINES.get(HOSTS.get(_key(destination)))
+    query = query.strip(' «»"')
+    if not engine or not query or MULTIPLE.search(query) or re.search(r"\band\s+(?:open|run|search|find)\b", query, re.I):
+        return None
+    title, base, key = engine
+    return "поиск в " + title, base + "?" + urlencode({key: query})
+
 
 def _address(value, explicit):
     if re.search(r'[\s\\\x00-\x1f\x7f"<>]', value):
@@ -89,6 +125,11 @@ def website_request(line):
     line = TAIL.sub("", line.rstrip(" .!?"))
     if re.search(r"[\r\n\x00]", line):
         return None
+    search = _search(line)
+    if search:
+        return search
+    line = re.sub(r"^(?:открой|запусти) браузер,? и (?:зайди на|перейди на|открой) ",
+                  "открой в браузере ", line, flags=re.I)
     match = REQUEST.fullmatch(line)
     if not match:
         return None
@@ -97,9 +138,6 @@ def website_request(line):
     if suffix:
         name = name[:suffix.start()]
     explicit = bool(site or navigate or suffix or (verb or "").lower() == "visit")
-    search = re.fullmatch(r"(.+?),?\s+и\s+(?:найди|поищи)(?:\s+там)?\s+(.+)", name, re.I)
-    if search and HOSTS.get(_key(search[1])) == "www.youtube.com" and not MULTIPLE.search(search[2]):
-        return "поиск YouTube", "https://www.youtube.com/results?" + urlencode({"search_query": search[2]})
     if MULTIPLE.search(name) or re.match(r"^(?:приложение|программу|файл|папку)\b", name, re.I):
         return None
     name = name.strip(' «»"')

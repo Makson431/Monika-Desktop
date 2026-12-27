@@ -203,6 +203,12 @@ def bundled_audio(text, rate, cancel):
     return pack_speech(np.frombuffer(b"".join(chunks), dtype="<i2"), hz)
 
 
+@lru_cache(maxsize=1)
+def _load_piper(path, modified, config_modified):
+    from piper import PiperVoice
+    return PiperVoice.load(path)
+
+
 def piper_audio(text, rate, model_path, cancel):
     path = Path(model_path)
     if (
@@ -211,9 +217,9 @@ def piper_audio(text, rate, model_path, cancel):
         or not Path(str(path) + ".json").is_file()
     ):
         raise ValueError("Для Piper выбери файл .onnx с соседним .onnx.json.")
-    from piper import PiperVoice, SynthesisConfig
+    from piper import SynthesisConfig
 
-    voice = PiperVoice.load(path)
+    voice = _load_piper(path, path.stat().st_mtime_ns, Path(str(path) + ".json").stat().st_mtime_ns)
     chunks = []
     config = SynthesisConfig(length_scale=1 / (1 + rate / 100))
     for chunk in voice.synthesize(text, syn_config=config):
@@ -294,7 +300,13 @@ def synthesize(text, rate, model_path, cancel: threading.Event, *, local_only=Fa
     failed = []
     if model_path:
         choices.append(("Piper", lambda: piper_audio(text, rate, model_path, cancel)))
-    directory = voice_directory(cancel) if not model_path else None
+    try:
+        directory = voice_directory(cancel, download=not model_path)
+    except InterruptedError:
+        raise
+    except Exception:
+        directory = None
+        failed.append("пакет голоса")
     if directory:
         choices.append(("Моника", lambda: pack_speech(load_voice(directory).speak(text, rate, cancel), 24000)))
     try:
