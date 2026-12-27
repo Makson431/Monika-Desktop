@@ -1,7 +1,7 @@
 {
   "name": "monika-local-code",
   "displayName": "Моника · Код",
-  "version": "1.3.0",
+  "version": "2.0.0",
   "publisher": "makson431",
   "description": "Написать или изменить выделенный фрагмент с помощью локальной Ollama и сравнить результат до применения.",
   "repository": {"type": "git", "url": "https://github.com/Makson431/Monika-Desktop.git", "directory": "vscode"},
@@ -17,13 +17,17 @@
     "commands": [
       {"command": "monika.write", "title": "Написать код у курсора", "category": "Моника", "enablement": "!editorReadonly && !editorHasSelection"},
       {"command": "monika.rewrite", "title": "Изменить выделение", "category": "Моника", "enablement": "!editorReadonly && editorHasSelection"},
+      {"command": "monika.explain", "title": "Объяснить выделение и ошибки", "category": "Моника", "enablement": "editorHasSelection"},
+      {"command": "monika.tests", "title": "Составить unittest для выделения", "category": "Моника", "enablement": "editorHasSelection && editorLangId == python"},
       {"command": "monika.apply", "title": "Применить правку", "category": "Моника", "icon": "$(check)", "enablement": "resourceScheme == monika-preview"},
       {"command": "monika.discard", "title": "Отклонить правку", "category": "Моника", "icon": "$(close)", "enablement": "resourceScheme == monika-preview"}
     ],
     "menus": {
       "editor/context": [
         {"command": "monika.write", "when": "!editorReadonly && !editorHasSelection", "group": "1_modification@81"},
-        {"command": "monika.rewrite", "when": "!editorReadonly && editorHasSelection", "group": "1_modification@82"}
+        {"command": "monika.rewrite", "when": "!editorReadonly && editorHasSelection", "group": "1_modification@82"},
+        {"command": "monika.explain", "when": "editorHasSelection && resourceScheme != monika-preview", "group": "1_modification@83"},
+        {"command": "monika.tests", "when": "editorHasSelection && editorLangId == python && resourceScheme != monika-preview", "group": "1_modification@84"}
       ],
       "editor/title": [
         {"command": "monika.apply", "when": "resourceScheme == monika-preview", "group": "navigation@1"},

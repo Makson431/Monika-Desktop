@@ -82,8 +82,15 @@ class Character(QWidget):
             self.moves.touch()
             self.last_cursor = pos
         old = self.moves.state
-        self.moves.autonomous = self.cfg.motion and not self.freeze
+        self.moves.contextual = self.cfg.contextual
+        self.moves.stationary = self.freeze
+        self.moves.autonomous = self.cfg.motion and (not self.freeze or self.cfg.contextual)
         self.moves.update(dt, pos.x())
+        if self.moves.task != getattr(self, "occupation", ""):
+            self.occupation = self.moves.task
+            self.setToolTip({"book": "Читаю", "cup": "Перерыв", "phone": "Проверяю телефон",
+                             "laptop": "Работаю рядом", "headphones": "Слушаю музыку",
+                             "pillow": "Сплю"}.get(self.occupation, ""))
         if self.moves.state != old and not self.moves.social:
             if self.moves.state == State.TRIP:
                 self.set_mood(Emotion.SURPRISED, 1.3)
@@ -98,7 +105,8 @@ class Character(QWidget):
             self.event_mood_until = 0
             self.anim.emotion(self.conversation_mood)
         self.level = level
-        self.anim.step(dt)
+        self.anim.step(dt, self.moves.state, level, self.moves.look,
+                       self.moves.task, self.moves.variant, self.cfg.expressive)
         self.render_geometry()
 
     def render_geometry(self):

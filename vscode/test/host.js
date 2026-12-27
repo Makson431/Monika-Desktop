@@ -20,7 +20,9 @@ async function run() {
     for await (const chunk of req) body += chunk;
     queries.push(JSON.parse(body));
     res.setHeader('content-type', 'application/json');
-    res.end(JSON.stringify({done: true, message: {content: JSON.stringify({code: 'print(42)'})}}));
+    const mode = JSON.parse(queries.at(-1).messages[1].content).mode;
+    const code = mode === 'explain' ? 'Разбор ошибки' : mode === 'tests' ? 'import unittest' : 'print(42)';
+    res.end(JSON.stringify({done: true, message: {content: JSON.stringify({code})}}));
   });
   server.listen(11434, '127.0.0.1');
   await once(server, 'listening');
@@ -56,7 +58,27 @@ async function run() {
     await vs.workspace.applyEdit(edit);
     await vs.commands.executeCommand('monika.apply', outdated);
     assert.equal(doc.getText(), '# local only\nx = 0\n# my edit');
-    console.log('MONIKA_HOST_OK · compare, scope, apply, undo, discard, stale version');
+    const diagnostics = vs.languages.createDiagnosticCollection('monika-test');
+    diagnostics.set(doc.uri, [
+      new vs.Diagnostic(new vs.Range(1, 0, 1, 1), 'inside'),
+      new vs.Diagnostic(new vs.Range(0, 0, 0, 5), 'outside')
+    ]);
+    for (const [command, lang, content] of [['explain', 'plaintext', 'Разбор ошибки'], ['tests', 'python', 'import unittest']]) {
+      const source = await vs.window.showTextDocument(doc);
+      source.selection = new vs.Selection(1, 0, 1, 5);
+      const result = await propose(command);
+      assert.equal(result?.scheme, 'untitled');
+      const opened = await vs.workspace.openTextDocument(result);
+      assert.equal(opened.getText(), content);
+      assert.equal(opened.languageId, lang);
+      assert.equal(doc.getText(), '# local only\nx = 0\n# my edit');
+      const sent = JSON.parse(queries.at(-1).messages[1].content);
+      assert.equal(sent.original, 'x = 0');
+      if (command === 'explain') assert.deepEqual(sent.diagnostics, [{line: 2, message: 'inside'}]);
+      else assert.equal(sent.diagnostics, undefined);
+    }
+    diagnostics.dispose();
+    console.log('MONIKA_HOST_OK · compare, scope, apply, undo, discard, stale version, explain, tests');
   } finally {
     vs.window.showInputBox = input;
     server.close();

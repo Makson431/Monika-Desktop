@@ -26,6 +26,8 @@ class Result:
     private: bool = True
     timer_seconds: int = 0
     alarm: reminders.Request | None = None
+    music_started: bool = False
+    record_history: bool = True
     editor: str = ""
 
 
@@ -213,6 +215,34 @@ NOTE_RECALL = re.compile(
     r"что (?:у меня |есть )?в заметках)(?:\s+(?:(?:про|об?|по|со словом)\s+)?(.+))?", re.I)
 
 
+RECORD = re.compile(
+    r"(?:(?:запомни|сохрани|добавь)\s+(проект|предпочтение|задачу|факт)(?:\s*:\s*|\s+)(.+)|"
+    r"(?:покажи|какие)(?: у меня)?(?: мои)?(?: незаверш[её]нные)? (задачи|проекты|предпочтения))", re.I)
+
+
+def _records(line, memory, cfg):
+    match = RECORD.fullmatch(line)
+    if not match:
+        return None
+    if cfg.temporary or not cfg.smart_memory:
+        return Result(Reply("Память отключена для этого диалога."), record_history=False)
+    if match[1]:
+        name, _, body = match[2].partition(":")
+        kind = {"проект": "project", "предпочтение": "preference",
+                "задачу": "task", "факт": "fact"}[match[1].casefold()]
+        try:
+            memory.remember(kind, name, body)
+            answer = "Сохранила в разделе «Память Моники»."
+        except ValueError as exc:
+            answer = str(exc)
+    else:
+        kind = {"проекты": "project", "предпочтения": "preference", "задачи": "task"}[match[3].casefold()]
+        rows = memory.records(kind=kind, active=True, limit=12)
+        answer = "\n".join(f"• {row.title}" + (f" — {row.body[:180]}" if row.body else "")
+                           for row in rows) or "Таких записей пока нет."
+    return Result(Reply(answer), record_history=False)
+
+
 def _note_request(line, memory):
     match = NOTE_RECALL.fullmatch(line)
     if not match:
@@ -281,7 +311,7 @@ def _execute(intent, cfg, memory, token, generating, progress, confirm, preview,
         (actions.open_vscode if editor == "vscode" else actions.open_pycharm)(path)
         return Result(Reply("Открыла " + EDITORS[editor] + "."), resource=str(path or ""), editor=editor)
     if action in SIMPLE:
-        return Result(actions.builtin(action, cfg), private=False)
+        return Result(actions.builtin(action, cfg), private=False, music_started=action == "music")
     if action in APPS:
         if not subject:
             return _question(intent, "subject", "Как называется приложение?")
@@ -396,7 +426,8 @@ def respond(text, cfg, memory, cancel, generating=None, progress=None, confirm=N
     if pending and pending.field == "subject" and pending.intent.action == "code" and "?" not in line:
         return _execute(replace(pending.intent, subject=line), *callbacks)
     simple = TAIL.sub("", local.rstrip(" .!?"))
-    result = _timer(simple) or _note_request(simple, memory) or _create_text(local, cancel)
+    result = (_records(simple, memory, cfg) or _timer(simple) or
+              _note_request(simple, memory) or _create_text(local, cancel))
     if result:
         return result
     intent = _direct(local)

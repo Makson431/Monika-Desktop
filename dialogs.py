@@ -127,6 +127,20 @@ class Preferences(Window):
         audio = add_page("Голос")
         visual = add_page("Внешний вид")
         code = add_page("Код")
+        features = add_page("Модули")
+        for key, title in (
+            ("contextual", "Реакции на приложение и бездействие"),
+            ("smart_memory", "Память проектов и предпочтений"),
+            ("objects", "Предметы на рабочем столе"),
+            ("vision", "Анализ экрана по разрешению"),
+            ("expressive", "Живые движения и реакции на курсор"),
+            ("developer", "Инструменты проекта"),
+            ("games", "Локальные мини-игры"),
+        ):
+            self.check(features, key, title)
+        hint = label("Отключение модуля сохраняет его данные. Анализ экрана требует отдельного выбора источника.", "hint")
+        hint.setWordWrap(True)
+        features.addRow(hint)
         editor = QComboBox()
         for key, name in EDITORS.items():
             editor.addItem(name, key)

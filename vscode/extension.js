@@ -50,7 +50,7 @@ async function finish(apply, target) {
   }
 }
 
-async function write(rewrite) {
+async function write(rewrite, mode) {
   const editor = vscode.window.activeTextEditor;
   if (!editor || editor.selections.length !== 1 || editor.selection.isEmpty === rewrite ||
       !['file', 'untitled'].includes(editor.document.uri.scheme)) {
@@ -63,11 +63,22 @@ async function write(rewrite) {
     return;
   }
   const doc = editor.document;
+  if (mode === 'tests' && doc.languageId !== 'python')
+    return vscode.window.showWarningMessage('Выдели фрагмент Python для создания unittest.');
   const range = editor.selection;
   const draft = {doc, version: doc.version, range, column: editor.viewColumn};
   const original = doc.getText(range);
   const prefix = doc.lineAt(range.start).text.slice(0, range.start.character);
-  const task = await vscode.window.showInputBox({
+  const diagnostics = mode === 'explain' ? vscode.languages.getDiagnostics(doc.uri)
+    .filter(d => d.range.intersection(range)?.isEmpty === false)
+    .slice(0, 6).map(d => ({line: d.range.start.line + 1, message: d.message.slice(0, 300)})) : [];
+  const task = mode ? await vscode.window.showInputBox({
+    title: mode === 'tests' ? 'Моника  ·  Составить unittest' : 'Моника  ·  Объяснить выделение',
+    prompt: 'Локальная Ollama получит выделение' + (diagnostics.length ? ' и диагностику этих строк.' : '.') +
+      ' Результат откроется без сохранения.',
+    value: mode === 'tests' ? 'Проверь обычные и граничные случаи.' : 'Объясни код, возможную ошибку и её исправление.',
+    validateInput: value => (value.trim() && value.length <= 5000) ? undefined : 'Задание до 5 000 символов.'
+  }) : await vscode.window.showInputBox({
     title: rewrite ? 'Моника  ·  Изменить выделение' : 'Моника  ·  Написать код',
     prompt: rewrite ? 'Локальная Ollama получит задачу и выделенный фрагмент.' :
       'Локальная Ollama получит задачу и название языка.',
@@ -86,7 +97,10 @@ async function write(rewrite) {
       const stop = token.onCancellationRequested(() => controller.abort());
       const timer = setTimeout(() => controller.abort('timeout'), 180000);
       try {
-        return await generate({language: doc.languageId, original, task: task.trim()}, controller.signal);
+        const input = {language: doc.languageId, original, task: task.trim()};
+        if (mode) input.mode = mode;
+        if (diagnostics.length) input.diagnostics = diagnostics;
+        return await generate(input, controller.signal);
       } finally {
         clearTimeout(timer);
         stop.dispose();
@@ -94,6 +108,13 @@ async function write(rewrite) {
     });
     if (controller.signal.aborted) return;
     if (!fresh(draft)) return vscode.window.showWarningMessage('Документ изменился во время генерации. Повтори запрос.');
+    if (mode) {
+      const result = await vscode.workspace.openTextDocument({
+        language: mode === 'tests' ? 'python' : 'plaintext', content: code
+      });
+      await vscode.window.showTextDocument(result, {viewColumn: vscode.ViewColumn.Beside, preview: false});
+      return result.uri;
+    }
     draft.fragment = formatFragment(code, original, prefix, doc.eol === vscode.EndOfLine.CRLF ? '\r\n' : '\n');
     if (draft.fragment === original) return vscode.window.showInformationMessage('Этот фрагмент уже совпадает с ответом.');
     const text = doc.getText();
@@ -135,6 +156,8 @@ function activate(context) {
     }),
     command('write', () => write(false)),
     command('rewrite', () => write(true)),
+    command('explain', () => write(true, 'explain')),
+    command('tests', () => write(true, 'tests')),
     command('apply', uri => finish(true, uri)),
     command('discard', uri => finish(false, uri))
   );

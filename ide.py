@@ -120,3 +120,43 @@ def open_pycharm(path=None):
         elif not (root / ".venv").is_dir():
             arguments.append(str(root))
     subprocess.Popen(arguments, shell=False)
+
+
+def open_symbol(path, line=1):
+    """Только явный выбор пользователя в индексе, без оболочки."""
+    path = Path(path).resolve(strict=True)
+    if not path.is_file() or not isinstance(line, int) or line < 1:
+        raise ValueError("Укажи существующий файл и номер строки.")
+    subprocess.Popen([str(find_vscode()), "--reuse-window", "--goto", f"{path}:{line}"], shell=False)
+
+
+def git_status(folder):
+    """Фиксированная операция чтения. Не обрабатываем команды или аргументы от модели."""
+    root = Path(folder).resolve(strict=True)
+    git_dir = root / ".git"
+    if not git_dir.is_dir() or git_dir.resolve() != git_dir:
+        raise ValueError("Выбери корень обычного локального репозитория Git.")
+    # Исключаем поиск исполняемого файла в рабочем каталоге проекта.
+    paths = os.pathsep.join(value for value in os.get_exec_path() if Path(value).is_absolute()
+                            and not Path(value).resolve().is_relative_to(root))
+    git = shutil.which("git.exe" if os.name == "nt" else "git", path=paths)
+    if not git or Path(git).resolve().is_relative_to(root):
+        raise OSError("Git не найден в PATH.")
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env.update(GIT_OPTIONAL_LOCKS="0", GIT_TERMINAL_PROMPT="0", GIT_CONFIG_GLOBAL=os.devnull,
+               GIT_CONFIG_NOSYSTEM="1", GIT_PAGER="cat", GIT_LITERAL_PATHSPECS="1")
+    flags = [git, "--no-pager", "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false",
+             "-c", "core.hooksPath=" + os.devnull, "-c", "core.quotePath=false",
+             "-c", "submodule.recurse=false", "-C", str(root)]
+    # Пропускаем репозитории с локальными фильтрами, которые Git может запускать при status.
+    config = (git_dir / "config").read_text(encoding="utf-8", errors="replace")
+    import re
+    if re.search(r"(?im)^\s*\[\s*(?:filter|include|includeif|diff|extensions)\b", config):
+        raise ValueError("В проекте заданы дополнительные обработчики Git. Проверь статус в своей IDE.")
+    finished = subprocess.run([*flags, "status", "--short", "--branch", "--no-renames",
+                               "--untracked-files=normal", "--ignore-submodules=all"],
+                              stdin=subprocess.DEVNULL, capture_output=True, timeout=12, env=env,
+                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), shell=False)
+    if finished.returncode:
+        raise OSError("Не удалось прочитать статус Git. Проверь права на репозиторий.")
+    return finished.stdout[:32000].decode("utf-8", errors="replace")

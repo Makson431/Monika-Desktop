@@ -51,6 +51,13 @@ class Settings:
     rate: int = 0
     glitches: int = 28
     motion: bool = True
+    contextual: bool = True
+    smart_memory: bool = True
+    objects: bool = True
+    vision: bool = True
+    expressive: bool = True
+    developer: bool = True
+    games: bool = True
     temporary: bool = False
     wake_enabled: bool = False
     microphone_muted: bool = False

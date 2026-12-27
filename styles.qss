@@ -72,3 +72,34 @@ QWidget#settingsPage QComboBox QAbstractItemView::item { min-height: 23px; }
 QWidget#settingsPage QComboBox QAbstractItemView::item:selected { background: #007A38; }
 QWidget#settingsPage QComboBox QAbstractItemView::item:hover { background: #174D2D; }
 QWidget#settingsPage QComboBox QAbstractItemView::item:disabled { color: #647D6D; }
+QPushButton#captureStop { color: #B5FFD1; background: #103420; border: 1px solid #00C157; padding: 3px; font-size: 12px; }
+QPushButton#captureStop:hover { background: #22563B; }
+QTreeWidget { background: #070D09; border: 1px solid #34583F; border-radius: 5px; padding: 4px; }
+QTreeWidget::item { padding: 4px; }
+QTreeWidget::item:selected { background: #174D2D; color: #E8FFEE; }
+QTreeWidget::item:hover:!selected { background: #132C20; }
+QTreeWidget::indicator { width: 14px; height: 14px; border: 1px solid #50836B; border-radius: 3px; }
+QTreeWidget::indicator:checked { background: #00FF66; border: 2px solid #007A38; }
+QSplitter::handle { background: #284635; width: 2px; margin: 3px; }
+
+QLabel#gamePrompt { color: #E8FFEE; font-weight: 600; font-size: 15px; }
+QPushButton#gameCell { background: #10251A; color: #E8FFEE; font-size: 16px;
+  padding: 1px; border-radius: 5px; border: 1px solid #2A583B; }
+QPushButton#gameCell[tile="dark"] { background: #0B1911; }
+QPushButton#gameCell[tile="light"] { background: #22422F; }
+QPushButton#gameCell[mode="chess"] { font-family: "Segoe UI Symbol", "Apple Symbols", "DejaVu Sans";
+  border-radius: 2px; border: 1px solid transparent; }
+QPushButton#gameCell[mode="grid"], QPushButton#gameCell[mode="sequence"] { font-size: 30px; }
+QPushButton#gameCell[pad="1"] { background: #174547; }
+QPushButton#gameCell[pad="2"] { background: #423A1C; }
+QPushButton#gameCell[pad="3"] { background: #1F4120; }
+QPushButton#gameCell[mark="chosen"], QPushButton#gameCell[mark="flash"] {
+  background: #00FF66; color: #050505; border-color: #39FF14; }
+QPushButton#gameCell[mark="last"] { border-color: #85BC93; background: #2A5638; }
+QPushButton#gameCell[mark="target"], QPushButton#gameCell[mark="ok"] {
+  background: #025C32; color: #8FFFAA; border-color: #00FF66; }
+QPushButton#gameCell[mark="open"], QPushButton#gameCell[mark="number"] {
+  background: #050505; border-color: #18251C; color: #A0FFBD; }
+QPushButton#gameCell[mark="bad"] { background: #5B232B; color: #FFC3CC; }
+QPushButton#gameCell:hover { border: 1px solid #00FF66; }
+QPushButton#gameCell:pressed { background: #007A38; color: #FFFFFF; }

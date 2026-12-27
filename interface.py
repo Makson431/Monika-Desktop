@@ -224,6 +224,7 @@ class ReplyPanel(QWidget):
     submit = Signal(str)
     contentChanged = Signal()
     stopAudio = Signal()
+    stopCapture = Signal()
     settings = Signal()
     history = Signal()
     hidden = Signal()
@@ -273,6 +274,12 @@ class ReplyPanel(QWidget):
         rule.setFixedHeight(1)
         rule.setStyleSheet("background:#2C4534;")
         root.addWidget(rule)
+        self.capture_stop = QPushButton()
+        self.capture_stop.setObjectName("captureStop")
+        self.capture_stop.setAccessibleName("Остановить захват экрана")
+        self.capture_stop.clicked.connect(self.stopCapture)
+        self.capture_stop.hide()
+        root.addWidget(self.capture_stop)
         row = QHBoxLayout()
         self.author = label("МОНИКА", "eyebrow")
         row.addWidget(self.author)
@@ -598,9 +605,18 @@ class ReplyPanel(QWidget):
                 pt = self.reply.viewport().mapTo(self, end.bottomLeft())
                 p.fillRect(QRect(pt.x() + 2, pt.y() - 2, 7, 2), QColor("#00FF66"))
 
+    def set_capture(self, mode):
+        self.watching = bool(mode)
+        title = {"window": "Окно", "region": "Область", "desktop": "Весь экран · 60 с",
+                 "portal": "Системный выбор"}.get(mode, "")
+        self.capture_stop.setText(f"●  {title}    ×")
+        self.capture_stop.setVisible(bool(mode))
+        self.set_status(self.raw_status)
+        self.contentChanged.emit()
+
     def set_status(self, value):
         self.raw_status = value
-        prefix = "◉ Слежка · " if self.watching else "◌ " if self.cfg.temporary else "●  "
+        prefix = "◌ " if self.cfg.temporary else "●  "
         self.status.setText(prefix + value)
         self.status.setToolTip("Временный диалог" if self.cfg.temporary else "История сохраняется на компьютере")
         busy = value in (LISTEN, PROCESS, GENERATE, SPEAK)
@@ -645,7 +661,7 @@ class ReplyPanel(QWidget):
         lines = max(draft_rows, rows(self.question), rows(self.full))
         extra = min(12, max(0, lines - 4))
         w = min(384 + extra * 14, a.width())
-        h = min(258 + extra * 18 + (0 if self.choices.isHidden() else 34), a.height())
+        h = min(258 + extra * 18 + (34 if self.watching else 0) + (0 if self.choices.isHidden() else 34), a.height())
         self.entry.setFixedHeight(min(94, 32 + 18 * max(0, draft_rows - 1)))
         left = pet.left() - a.left() - gap
         right = a.right() - pet.right() - gap

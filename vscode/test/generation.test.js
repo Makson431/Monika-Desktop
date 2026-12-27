@@ -35,3 +35,20 @@ test('Обрезанные, пустые и неоднозначные прав�
   await assert.rejects(generate(input, signal, async () => new Response('', {status: 404})), /ollama pull/);
   await assert.rejects(generate({...input, original: 'x'.repeat(20000)}, signal), /20 000/);
 });
+
+test('Отдельные инструкции для разбора кода и создания тестов', async () => {
+  for (const [mode, pattern] of [['explain', /разбор/], ['tests', /unittest/]]) {
+    await generate({...input, mode}, signal, async (_, options) => {
+      const body = JSON.parse(options.body);
+      assert.match(body.messages[0].content, pattern);
+      assert.doesNotMatch(body.messages[0].content, /для замены/);
+      return Response.json({message: {content: '{"code":"ok"}'}});
+    });
+  }
+});
+test('Диагностика, задание и выделение фильтруются до обращения к Ollama', async () => {
+  for (const data of [{task: 'api_key = "private"'}, {original: 'password="private"'},
+    {diagnostics: [{message: 'bearer example'}]}]) {
+    await assert.rejects(generate({...input, ...data}, signal, () => assert.fail('network')), /секрет/);
+  }
+});

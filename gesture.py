@@ -1,5 +1,5 @@
 from functools import lru_cache
-from math import exp, pi, sin
+from math import cos, exp, pi, sin
 
 from PIL import Image
 from PySide6.QtCore import Qt
@@ -7,15 +7,23 @@ from PySide6.QtGui import QImage, QPixmap
 
 
 @lru_cache(maxsize=128)
-def gesture_mesh(width, height, phase, raised):
+def gesture_mesh(width, height, phase, raised, head=None):
     """Обратная деформация: плавный жест руки и кивок на непрерывной сетке."""
-    wave = sin(phase * pi / 12)
-    nod = sin(phase * pi / 12 + 0.6)
+    wave = sin(phase * pi / 12) if phase >= 0 else 0
+    nod = sin(phase * pi / 12 + 0.6) if phase >= 0 else 0
 
     def source(x, y):
         u, v = x / width, y / height
         # Нулевая деформация по контуру удерживает всю исходную иллюстрацию в кадре.
         edge = min(1, max(0, min(u, 1 - u, v, 1 - v) * 16))
+        if head:
+            # Единое вращение лица вокруг шеи. Переход к неподвижным плечам ниже подбородка.
+            cx, cy, tilt = head
+            anchor_x, anchor_y = width * cx, height * cy
+            angle = tilt * pi / 180 * edge * min(1., max(0., (cy + .10 - v) / .20))
+            dx, dy = x - anchor_x, y - anchor_y
+            x = anchor_x + dx * cos(angle) - dy * sin(angle)
+            y = anchor_y + dx * sin(angle) + dy * cos(angle)
         upper = exp(-(((u - 0.58) / 0.39) ** 2) - ((v - 0.32) / 0.29) ** 2)
         hand_x = 0.20 if raised else 0.43
         hand_y = 0.65 if raised else 0.77
@@ -51,7 +59,7 @@ class Gesture:
         self.previous = None
         self.out = None
 
-    def render(self, pix, age, height, raised):
+    def render(self, pix, age, height, raised, head=None, moving=True):
         # Кэш ограничен даже при произвольной последовательности кадров и эмоций.
         scale = min(720, max(240, int(height) // 16 * 16))
         key = (pix.cacheKey(), scale)
@@ -73,13 +81,13 @@ class Gesture:
             if len(self.inputs) >= 12:
                 self.inputs.pop(next(iter(self.inputs)))
             self.inputs[key] = img
-        phase = int(age * 14) % 24
-        frame = (key, phase, raised)
+        phase = int(age * 14) % 24 if moving else -1
+        frame = (key, phase, raised, head)
         if self.previous != frame:
             out = img.transform(
                 img.size,
                 Image.Transform.MESH,
-                gesture_mesh(*img.size, phase, raised),
+                gesture_mesh(*img.size, phase, raised, head),
                 Image.Resampling.BILINEAR,
             )
             data = out.tobytes()

@@ -652,6 +652,65 @@ class NativeInterface(unittest.TestCase):
             heard("Расскажи о музыке")
             send.assert_called_once_with("Расскажи о музыке", voice=True)
 
+    def test_modules_and_scoped_capture_consent(self):
+        ctl = self.ctl
+        menu = QMenu()
+        ctl.fill_menu(menu)
+        games = next(a.menu() for a in menu.actions() if a.text() == "Игры")
+        self.assertEqual(len(games.actions()), 6)
+        with patch.object(ctl, "screen_image", return_value="frame") as grab, patch(
+            "main.ask", return_value=Reply("Только локальный кадр")
+        ) as ask:
+            ctl.set_watching(True, "region", ("mock", None))
+            ctl.observe(time.monotonic() + 100)
+            grab.assert_not_called()
+            ctl.send("Какая ошибка на экране?")
+            self.until(lambda: "кадр" in ctl.panel.full and not ctl.busy)
+            self.assertEqual(ask.call_count, 1)
+            self.assertEqual(ask.call_args.args[1], [])
+            self.assertFalse(ctl.memory.recent())
+            source = ctl.vision_source
+            ctl.panel.capture_stop.click()
+            self.assertFalse(ctl.panel.watching)
+            self.assertTrue(source.closed)
+            self.assertIsNone(source.reply)
+            dialog = Preferences(ctl.cfg, ctl.panel, 4)
+            for key in ("vision", "games", "objects", "developer", "smart_memory", "contextual", "expressive"):
+                dialog.widgets[key].setChecked(False)
+            with patch.object(Settings, "save"):
+                ctl.apply_settings(dialog.result_settings())
+            ctl.set_watching(True)
+            self.assertFalse(ctl.panel.watching)
+            ctl.fill_menu(menu)
+            self.assertFalse(set(a.text() for a in menu.actions()) &
+                             {"Игры", "Память Моники…", "Предметы", "Анализ экрана"})
+            dialog.deleteLater()
+        menu.deleteLater()
+
+    def test_memory_editor_updates_and_deletes_selected_task(self):
+        from memory_view import MemoryEditor
+        w = MemoryEditor(self.ctl.panel, self.ctl.memory)
+        self.addCleanup(w.deleteLater)
+        self.until(lambda: not w.jobs.active)
+        w.kind.setCurrentIndex(w.kind.findData("task"))
+        w.title.setText("Проверить сборку")
+        w.project.setText("Атлас")
+        w.save.click()
+        self.until(lambda: len(w.rows) == 1 and not w.jobs.active)
+        w.list.setCurrentRow(0)
+        self.assertEqual(w.title.text(), "Проверить сборку")
+        w.completed.setChecked(True)
+        w.save.click()
+        self.until(lambda: not w.jobs.active)
+        self.assertTrue(self.ctl.memory.records()[0].done)
+        w.list.setCurrentRow(0)
+        w.delete.click()
+        self.assertTrue(self.ctl.memory.records())
+        w.delete.click()
+        self.until(lambda: not w.jobs.active)
+        self.assertFalse(self.ctl.memory.records())
+        w.reject()
+
     def test_watch_is_optional_and_discards_cancelled_frame(self):
         ctl = self.ctl
         with patch.object(ctl, "screen_image", return_value="fake") as capture, patch(

@@ -64,3 +64,33 @@ def editor_request(text, resource=""):
             task = ""
         return Intent("code", task, editor=editor)
     return None
+
+
+def explain_traceback(trace):
+    """Короткая локальная диагностика остаётся доступной при отключённой Ollama."""
+    from project_index import TRACE
+    hints = {
+        "SyntaxError": "Проверь скобки, кавычки и двоеточия на отмеченной и предыдущей строках.",
+        "IndentationError": "Выровняй отступ блока и проверь смешение табуляции с пробелами.",
+        "NameError": "Убедись, что имя определено или импортировано до обращения.",
+        "ModuleNotFoundError": "Проверь имя модуля и интерпретатор выбранного окружения.",
+        "ImportError": "Проверь экспортируемое имя и циклические импорты.",
+        "AttributeError": "Проверь тип объекта и случай, когда вместо него получено None.",
+        "TypeError": "Сопоставь типы аргументов и сигнатуру вызываемой функции.",
+        "ValueError": "Проверь формат входных данных и допустимый диапазон значения.",
+        "KeyError": "Проверь наличие ключа в словаре перед чтением.",
+        "IndexError": "Сравни индекс с длиной последовательности.",
+        "FileNotFoundError": "Проверь рабочую папку и путь к файлу.",
+        "ZeroDivisionError": "Обработай нулевое значение делителя.",
+    }
+    frames = TRACE.findall(trace)
+    errors = re.findall(r"(?m)^\s*([\w.]+(?:Error|Exception))\s*:(.*)$", trace)
+    if not errors:
+        return ""
+    name, message = errors[-1]
+    result = [name + " · " + message.strip()[:360]]
+    if frames:
+        path, line = frames[-1]
+        result.append(f"{path} · строка {line}")
+    result.append(hints.get(name.split(".")[-1], "Начни с последнего вызова в трассировке и проверь его входные данные."))
+    return "\n".join(result)

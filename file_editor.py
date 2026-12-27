@@ -52,18 +52,33 @@ class Document:
             raise ValueError("Выбран двоичный файл.")
         return cls(path, raw, encoding, text)
 
-    def save(self, content):
-        if (not self.before and os.linesep == "\r\n") or "\r\n" in self.text:
+    def encoded(self, content, *, preserve_endings=False):
+        if not preserve_endings and ((not self.before and os.linesep == "\r\n") or "\r\n" in self.text):
             content = content.replace("\r\n", "\n").replace("\n", "\r\n")
         raw = content.encode(self.encoding)
         if self.encoding.startswith("utf-16"):
             raw = self.before[:2] + raw
+        return raw
+
+    def save(self, content):
+        self.write_bytes(self.encoded(content))
+
+    def write_bytes(self, raw):
         if self.before is None:
             self.path.parent.mkdir(parents=True, exist_ok=True)
-            with self.path.open("xb") as stream:
-                stream.write(raw)
+            stream = self.path.open("xb")
+            created = os.fstat(stream.fileno())
+            try:
+                with stream:
+                    if stream.write(raw) != len(raw):
+                        raise OSError("Не удалось записать файл целиком.")
+            except OSError:
+                # Только недописанный файл, который мы создали сами.
+                if self.path.exists() and os.path.samestat(created, self.path.lstat()):
+                    self.path.unlink()
+                raise
             return
-        if self.path.read_bytes() != self.before:
+        if self.path.stat().st_size != len(self.before) or self.path.read_bytes() != self.before:
             raise ValueError("Файл изменился после открытия. Открой свежую версию.")
         target = QSaveFile(str(self.path))
         if not target.open(QIODevice.OpenModeFlag.WriteOnly) or target.write(raw) != len(raw) or not target.commit():
@@ -310,3 +325,67 @@ def review(parent, doc, content):
     accepted = bool(dialog.exec())
     dialog.deleteLater()
     return accepted
+
+
+@dataclass(frozen=True)
+class Change:
+    name: str
+    before: bytes | None
+    after: bytes | None
+    old_text: str
+    new_text: str
+
+    def inverse(self):
+        return Change(self.name, self.after, self.before, self.new_text, self.old_text)
+
+    def diff(self):
+        return "\n".join(difflib.unified_diff(
+            self.old_text.splitlines(), self.new_text.splitlines(),
+            "a/" + self.name if self.before is not None else "/dev/null",
+            "b/" + self.name if self.after is not None else "/dev/null", lineterm="")) or "Изменились окончания строк."
+
+
+def commit_changes(root, changes):
+    """Проверяем весь набор до первой записи. Возвращаем обратные изменения для отмены."""
+    from project_index import safe_path
+    if not 1 <= len(changes) <= 5 or len({c.name.casefold() for c in changes}) != len(changes):
+        raise ValueError("Нужны от одного до пяти разных файлов.")
+
+    def check(change):
+        path = safe_path(root, change.name, new=change.before is None)
+        if change.before is None:
+            if path.exists():
+                raise FileExistsError(f"Файл уже существует. {change.name}")
+        elif (not path.exists() or path.stat().st_size != len(change.before)
+              or path.read_bytes() != change.before):
+            raise ValueError(f"{change.name} изменился после предпросмотра. Обнови индекс.")
+        return path
+
+    def apply(change):
+        path = check(change)
+        if change.after is None:
+            # Только отмена создания ранее подтверждённого файла с неизменившимся содержимым.
+            if change.before is None:
+                raise ValueError("Не задано исходное содержимое.")
+            path.unlink()
+        else:
+            Document(path, change.before, "utf-8", change.old_text).write_bytes(change.after)
+
+    for change in changes:
+        check(change)
+    undo = []
+    try:
+        for change in changes:
+            apply(change)
+            undo.insert(0, change.inverse())
+    except (OSError, ValueError) as exc:
+        failed = []
+        for reverse in undo:
+            try:
+                apply(reverse)
+            except (OSError, ValueError):
+                failed.append(reverse.name)
+        if failed:
+            raise OSError("Не удалось вернуть файлы. Проверь " + ", ".join(failed)) from exc
+        raise
+    return tuple(undo)

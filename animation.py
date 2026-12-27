@@ -1,7 +1,8 @@
 import hashlib
 import math
 import random
-from functools import lru_cache
+from collections import OrderedDict
+from functools import wraps
 from pathlib import Path
 
 import numpy as np
@@ -121,13 +122,37 @@ def blink_image(image, eyes):
     ).copy()
 
 
+def cached_frame(render):
+    """Общий бюджет промежуточных QImage и QPixmap одного комплекта спрайтов."""
+    @wraps(render)
+    def frame(self, *args, **kwargs):
+        key = (render.__name__, *args, *kwargs.items())
+        if key in self.frames:
+            self.frames.move_to_end(key)
+            return self.frames[key][0]
+        picture = render(self, *args, **kwargs)
+        cost = picture.width() * picture.height() * 4
+        if cost <= self.cache_budget:
+            while self.frames and (self.frame_bytes + cost > self.cache_budget or len(self.frames) >= 128):
+                self.frame_bytes -= self.frames.popitem(last=False)[1][1]
+            self.frames[key] = (picture, cost)
+            self.frame_bytes += cost
+        return picture
+    return frame
+
+
 class Artwork:
+    cache_budget = 48 * 1024 * 1024
+
     def __init__(self, folder):
         self.folder = Path(folder)
         self.images = {}
+        self.frames = OrderedDict()
+        self.frame_bytes = 0
         self.known = set()
         self.rigged = set()
         self.clips = {}
+        self.activities = {}
         self.issues = []
         self.gif = []
         self.gif_timing = []
@@ -171,6 +196,17 @@ class Artwork:
                 keys = ["thinking"]
             if keys:
                 self.clips[state] = keys
+        # Дополнительные полноразмерные позы. Незнакомые рисунки не получают чужую разметку лица.
+        for activity in ("book", "cup", "phone", "laptop", "headphones", "pillow",
+                         "sit_lean", "sit_rest", "look_left", "look_right"):
+            frames = []
+            for n in range(17):
+                key = "activities/" + activity + (f"_{n}" if n else "")
+                path = self.folder / (key + ".png")
+                if path.is_file() and self.load_image(key, path):
+                    frames.append(key)
+            if frames:
+                self.activities[activity] = frames
         for e in Emotion:
             for suffix in ("blink", "talk_1", "talk_2", "talk_3", "talk_4"):
                 name = f"{e.value}_{suffix}"
@@ -214,6 +250,8 @@ class Artwork:
         if not size.isValid() or max(size.width(), size.height()) > 5000:
             self.issues.append(path.name)
             return False
+        if key.startswith("activities/") and max(size.width(), size.height()) > 800:
+            reader.setScaledSize(size.scaled(800, 800, Qt.AspectRatioMode.KeepAspectRatio))
         img = reader.read()
         if img.isNull():
             self.issues.append(path.name)
@@ -232,20 +270,24 @@ class Artwork:
             self.known.add(key)
         return True
 
-    @lru_cache(maxsize=48)
+    @cached_frame
     def calibrated(self, key, mouth, blink):
         pic = self.images[key].toImage()
         if mouth is not None:
-            source = self.images["talk_2" if mouth else "talk_1"]
             p = QPainter(pic)
             area = QRectF(292, 222, 39, 32)
-            p.drawPixmap(area, source, area)
+            p.drawPixmap(area, self.images["talk_1"], area)
+            if mouth:
+                p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+                height = 8 + 3.25 * mouth
+                p.drawPixmap(QRectF(298, 239.5 - height / 2, 29, height),
+                             self.images["talk_2"], QRectF(298, 229, 29, 21))
             p.end()
         if blink:
             pic = blink_image(pic, TALK_EYES)
         return QPixmap.fromImage(pic)
 
-    @lru_cache(maxsize=64)
+    @cached_frame
     def expressive(self, key, opening, blink):
         # Слои совпадают по ориентирам в исходных файлах. Пользовательские замены
         # используют собственные кадры и не наследуют чужую геометрию лица.
@@ -285,7 +327,7 @@ class Artwork:
             p.end()
         return QPixmap.fromImage(pic)
 
-    @lru_cache(maxsize=28)
+    @cached_frame
     def tween_arm(self, index, step):
         following = (index + 1) % 4
         return arm_patch(
@@ -296,7 +338,7 @@ class Artwork:
             step / 6,
         )
 
-    @lru_cache(maxsize=32)
+    @cached_frame
     def talk_picture(self, index, step, opened, blink):
         base = self.calibrated(self.talk[index], opened, blink)
         if not step:
@@ -318,7 +360,10 @@ class Artwork:
             return "remorseful"
         return key if key in self.images else self.rest
 
-    def select(self, mood, state, age, level, blinking):
+    def select(self, mood, state, age, level, blinking, activity=""):
+        if activity in self.activities:
+            frames = self.activities[activity]
+            return self.images[frames[int(age * 6) % len(frames)]]
         key = self.mood_key(mood)
         mouth = None
         if state == State.TALK:
@@ -341,7 +386,7 @@ class Artwork:
                 index = next(i for i, end in enumerate(times) if phase < end)
                 start = times[index - 1] if index else 0
                 step = min(5, int(6 * (phase - start) / (times[index] - start)))
-                return self.talk_picture(index, step, level > 0.13, blinking)
+                return self.talk_picture(index, step, min(4, round(level * 6)), blinking)
             elif self.talk:
                 key = self.talk[min(len(self.talk) - 1, int(level * len(self.talk)))]
             elif self.gif:
@@ -378,17 +423,55 @@ class Animator:
         self.last_picture = self.outgoing = None
         self.pose_fade = 1.0
         self.gesture = Gesture()
+        self.elapsed = self.sleep = self.lips = self.lean = 0.
+        self.enabled = True
+        self.task = ""
+        self.variant = 0
+        self.blink_length = .13
+        self.double_blink = False
+        self.transition = .20
 
     def emotion(self, value):
         if self.mood != value:
             self.old, self.mood, self.fade = self.mood, value, 0.0
 
-    def step(self, dt):
+    def step(self, dt, state=State.IDLE, level=0., look=0., task="", variant=0, enabled=True):
+        self.elapsed += dt
+        self.enabled = enabled
+        self.task, self.variant = task, variant
         self.fade = min(1.0, self.fade + dt * 5)
-        self.pose_fade = min(1.0, self.pose_fade + dt * 6)
+        self.pose_fade = min(1.0, self.pose_fade + dt / self.transition)
         self.until_blink -= dt
-        if self.until_blink < -0.13:
-            self.until_blink = random.uniform(2.8, 5.9)
+        if self.until_blink < -self.blink_length:
+            self.blink_length = random.uniform(.095, .165) if enabled else .13
+            if enabled and not self.double_blink and random.random() < .13:
+                self.until_blink = random.uniform(.12, .23)
+                self.double_blink = True
+            else:
+                self.until_blink = random.uniform(2.8, 5.9)
+                self.double_blink = False
+        self.sleep += (float(state == State.SLEEP) - self.sleep) * (1 - math.exp(-3.7 * dt))
+        target = min(1., max(0., level)) if state == State.TALK and level > .035 else 0.
+        self.lips += (target - self.lips) * (1 - math.exp(-dt / (.025 if target > self.lips else .065)))
+        tilt = (look * 2.2 + .4 * math.sin(self.elapsed * 1.15)) * (1 - self.sleep) - self.sleep * 3.
+        if state == State.SIT:
+            tilt += (-.7, 1., 0.)[variant]
+        if task in ("book", "laptop", "phone"):
+            tilt += math.sin(self.elapsed * .78) * .85
+        self.lean += (tilt - self.lean) * (1 - math.exp(-4.5 * dt))
+
+    def pose(self, state, facing):
+        if not self.enabled:
+            return ""
+        if state in (State.SIT, State.SLEEP) and self.task in self.art.activities:
+            return self.task
+        if state == State.SIT:
+            key = ("", "sit_lean", "sit_rest")[self.variant]
+            return key if key in self.art.activities else ""
+        if state == State.IDLE and abs(self.lean) > 1.6:
+            key = "look_left" if self.lean * facing < 0 else "look_right"
+            return key if key in self.art.activities else ""
+        return ""
 
     @staticmethod
     def draw_frame(p, pic, w, h, state, age):
@@ -412,25 +495,41 @@ class Animator:
             else 0
         )
         p.translate(0, (body.height - h) / 2 - bob * h * 0.018)
-        pic = art.select(self.mood, state, age, level, self.until_blink < 0)
-        if state in (State.TALK, State.WAVE):
-            pic = self.gesture.render(
-                pic,
-                age,
-                h * p.device().devicePixelRatioF(),
-                self.mood == Emotion.CALM or state == State.WAVE,
-            )
-        if self.prev_state != state:
+        activity = self.pose(state, body.facing)
+        if self.enabled and state in (State.SIT, State.IDLE, State.TALK, State.SLEEP, State.THINK):
+            breath = (1 + math.sin(self.elapsed * 1.55)) * .0035
+            p.translate(w * .002 * math.sin(self.elapsed * .91), -h * breath)
+        blinking = self.until_blink < 0
+        level = self.lips if self.enabled else level
+        pic = art.select(self.mood, state, age, level, blinking, activity)
+        moving = state in (State.TALK, State.WAVE)
+        head = None
+        key = art.mood_key(self.mood)
+        if (self.enabled and not moving and not activity and key in art.rigged
+                and state not in art.clips and state in (State.IDLE, State.SIT, State.SLEEP, State.THINK)):
+            x, y = LANDMARKS[key][1][:2]
+            tilt = round(self.lean * body.facing * 3) / 3
+            if tilt:
+                head = (x / (512 * pic.width() / pic.height()), min(.8, y / 512 + .13), tilt)
+        if moving or head:
+            pic = self.gesture.render(pic, age, h * p.device().devicePixelRatioF(),
+                                      self.mood == Emotion.CALM or state == State.WAVE, head, moving)
+        pose = (state, activity)
+        if self.prev_state != pose:
+            sleeping = state == State.SLEEP or self.prev_state and self.prev_state[0] == State.SLEEP
+            self.transition = .78 if sleeping and self.enabled else .22
             self.outgoing = self.last_picture
             self.pose_fade = 0.0 if self.outgoing else 1.0
-            self.prev_state = state
-        if self.pose_fade < 1 and self.outgoing:
+            self.prev_state = pose
+        t = self.pose_fade ** 2 * (3 - 2 * self.pose_fade)
+        if t < 1 and self.outgoing:
+            p.setOpacity((1 - t) ** .65)
             self.draw_frame(p, self.outgoing, w, h, state, age)
-        p.setOpacity(self.pose_fade)
         if self.fade < 1:
-            old = art.select(self.old, state, age, level, self.until_blink < 0)
+            p.setOpacity(t ** .65 * (1 - self.fade) ** .65)
+            old = art.select(self.old, state, age, level, blinking, activity)
             self.draw_frame(p, old, w, h, state, age)
-            p.setOpacity(self.pose_fade * self.fade)
+        p.setOpacity((t * self.fade) ** .65)
         self.draw_frame(p, pic, w, h, state, age)
         p.setOpacity(1)
         self.last_picture = pic
