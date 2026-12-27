@@ -13,13 +13,24 @@ KINDS = {"project": "Проект", "preference": "Предпочтение", "t
 SENSITIVE = re.compile(
     r"(?i)(?:-----BEGIN [\w ]*PRIVATE KEY|\b(?:sk-|gh[pousr]_|github_pat_|AKIA|xox[baprs]-)[\w-]{10,}"
     r"|(?:password|passwd|secret|access[_ -]?token|token|bearer|api[_ -]?key|парол[ья]|токен|ключ (?:от |для )?api)"
-    r"\s*(?:[:=]\s*|\s+)\S+|://[^/\s:]+:[^/\s@]+@|[\w-]{18,}\.[\w-]{15,}\.[\w-]{15,}"
-    r"|(?<!\w)[a-z0-9_+/=-]{36,}(?!\w))")
+    r"\s*(?:[:=]\s*|\s+)\S+|://[^/\s:]+:[^/\s@]+@|(?<![\w-])[\w-]{18,}\.[\w-]{15,}\.[\w-]{15,})")
+OPAQUE = re.compile(r"(?i)(?<!\w)[a-z0-9_+/=-]{36,}(?!\w)")
 STOP = set("меня тебе есть это для про или этот этот что как мне мой мои наш нам уже нужно можно где когда если напомни пожалуйста какой такая хочу расскажи помоги сейчас было".split())
 
 
+def opaque_values(text):
+    for match in OPAQUE.finditer(text):
+        value = match[0]
+        # В UNIX разделитель каталогов также допустим в Base64. Для абсолютного
+        # пути проверяем каждое имя отдельно. Именованные ключи проверяются независимо.
+        if value.startswith("/") and value.count("/") >= 3 and "=" not in value:
+            yield from (part for part in value.split("/") if len(part) >= 36)
+        else:
+            yield value
+
+
 def sensitive(*texts):
-    return any(SENSITIVE.search(text) for text in texts)
+    return any(SENSITIVE.search(text) or any(opaque_values(text)) for text in texts)
 
 
 def terms(text):
@@ -206,9 +217,8 @@ def source_sensitive(text):
     """В программе token = Event() — переменная, а не сохранённый ключ."""
     for match in SENSITIVE.finditer(text):
         value = match[0]
-        if re.fullmatch(r"[a-zA-Z_]{36,}", value) and "_" in value:
-            continue
         if re.fullmatch(r"(?i)(?:token|secret|password)\s*=\s*(?:None|[A-Za-z_]\w*(?:\.[\w.]+)*\([^)]*\))[,;]?", value):
             continue
         return True
-    return False
+    return any(not (re.fullmatch(r"[a-zA-Z_]{36,}", value) and "_" in value)
+               for value in opaque_values(text))

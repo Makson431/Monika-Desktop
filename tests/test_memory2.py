@@ -63,3 +63,16 @@ class Memories(unittest.TestCase):
             reply = respond("Запомни проект Атлас: читаем карту", cfg, self.db, threading.Event())
             self.assertFalse(reply.record_history)
             self.assertEqual(len(self.db.records()), int(not temporary))
+
+    def test_long_unix_project_paths_do_not_look_like_a_token(self):
+        from memory import source_sensitive
+        directory = "/var/folders/h3/az6x21479cvgq4x9j2wd6wjc0000gn/T/tmp557ax3/"
+        path = directory + "calculator.py"
+        self.assertFalse(sensitive(path))
+        self.assertFalse(source_sensitive(path))
+        self.db.turn("Где программа?", "Файл " + path)
+        self.assertIn(path, self.db.recent()[0][3])
+        for text in (directory + "x" * 40, "token = " + path, "z" * 38,
+                     directory + "ghp_" + "q" * 22, "Bearer " + path):
+            self.assertTrue(sensitive(text))
+            self.assertTrue(source_sensitive(text))
